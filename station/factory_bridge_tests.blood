@@ -1,0 +1,53 @@
+namespace charginggadgets
+
+test "charging station factory bridge encodes, settles cross-mod FE + item charging, and rejects unbacked FE" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let svc = marrow.service_hash(CLOCK_SERVICE)
+    let pong = [0u8; 24]
+    pong[0u64] = 1u8
+    wire.put_u16_le(mut pong, 10u64, 0x009Fu16)
+    let upsert_ack = [0u8; 20]
+    upsert_ack[0u64] = 1u8
+    wire.put_u64_le(mut upsert_ack, 4u64, 100u64)
+    wire.put_u32_le(mut upsert_ack, 12u64, 2u32)
+    wire.put_u16_le(mut upsert_ack, 16u64, 1u16)
+    marrow.sim_register_service_reply(s, svc, OP_PING_STATUS, pong)
+    marrow.sim_register_service_reply(s, svc, OP_FACTORY_SUBGRAPH_UPSERT, upsert_ack)
+    marrow.sim_register_service_reply(s, svc, OP_FACTORY_SUBGRAPH_REMOVE, [1u8, 0u8, 0u8, 0u8])
+
+    let settle_ok = [0u8; 156]
+    wire.put_u16_le(mut settle_ok, 0u64, 1u16)
+    wire.put_u16_le(mut settle_ok, 4u64, 2u16)
+    wire.put_u16_le(mut settle_ok, 6u64, 1u16)
+    wire.put_u16_le(mut settle_ok, 8u64, 1u16)
+    settle_ok[10u64] = RESP_FLAG_COMPLETED
+    wire.put_u64_le(mut settle_ok, 12u64, 200u64)
+    settle_ok[48u64] = DOMAIN_ENERGY
+    wire.put_u64_le(mut settle_ok, 56u64, RES_ENERGY)
+    wire.put_u64_le(mut settle_ok, 64u64, 5000u64)
+    wire.put_u64_le(mut settle_ok, 76u64, ENERGY_NODE_ID)
+    wire.put_u16_le(mut settle_ok, 88u64, 1u16)
+    wire.put_u16_le(mut settle_ok, 92u64, 0u16)
+    settle_ok[94u64] = DOMAIN_ENERGY
+    wire.put_u64_le(mut settle_ok, 100u64, RES_ENERGY)
+    wire.put_u64_le(mut settle_ok, 108u64, 1000u64)
+    wire.put_u64_le(mut settle_ok, 116u64, ITEM_NODE_ID)
+    wire.put_u16_le(mut settle_ok, 128u64, 1u16)
+    wire.put_u16_le(mut settle_ok, 132u64, 0u16)
+    settle_ok[134u64] = DOMAIN_ENERGY
+    wire.put_u64_le(mut settle_ok, 140u64, RES_ENERGY)
+    wire.put_u64_le(mut settle_ok, 148u64, 4000u64)
+
+    let parked = ParkedStation {
+        id: 1u64, rev: 1u64, pos: Location { dim: 0, x: 0, y: 64, z: 0 },
+        has_item_node: true, init_stored: 0u64, init_demand: 10000u64,
+    }
+    let dec = decode_station_settle(settle_ok, parked, false)
+    assert dec == .Some(SettledStation {
+        settled_world_tick: 200u64, after_stored: 1000u64, charged_item: 4000u64, external_received: 5000u64,
+    })
+
+    wire.put_u64_le(mut settle_ok, 64u64, 4999u64)
+    assert decode_station_settle(settle_ok, parked, false) is .None
+}

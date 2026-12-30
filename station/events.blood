@@ -1,7 +1,7 @@
 namespace charginggadgets
 
 pub fn on_init() needs { marrow.Core } {
-    marrow.Core.log(.Info, "Charging Gadgets 0.2.3 initialized")
+    marrow.Core.log(.Info, "Charging Gadgets 0.2.4 initialized")
 }
 
 pub fn on_shutdown() needs { marrow.Core } {
@@ -124,7 +124,10 @@ priv fn Store.apply_chunk(mut db: Store, c: Chunk, loaded: bool, attempts: u8)
             db.close_at(p)
             db.detach(i)
             db.machines[i].check_owner = db.sleep.active()
-            if closed { db.park(i) }
+            if closed {
+                db.park(i)
+                db.park_factory(i)
+            }
         }
         members[kept] = p
         kept += 1u64
@@ -208,6 +211,7 @@ pub fn Store.destroy(mut db: Store, p: Location) needs { marrow.Core, marrow.Wor
     let c = p.chunk()
     if db.machines[i].check_owner && !marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz) { return }
     // The committed break authenticates the old owner after its block is gone.
+    db.settle_factory(i, true, true)
     let verified = false
     db.resume_work(i, mut verified)
     db.close_at(p)

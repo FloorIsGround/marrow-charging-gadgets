@@ -45,6 +45,7 @@ priv fn Store.discard_history(mut db: Store) {
 pub fn Store.pause_clock(mut db: Store) needs { marrow.Core } {
     if db.sleep.active() { marrow.Core.log(.Warn, "Charging Gadgets unloaded=paused (clock unavailable)") }
     db.discard_history()
+    db.discard_all_factories()
     db.sleep.instance = 0u32
     db.sleep.checked = true
 }
@@ -89,6 +90,7 @@ pub fn Store.verify_clock(mut db: Store, at_edge: bool) -> bool needs { marrow.C
 /// A new block at the same coordinates cannot redeem the previous
 /// machine's work, even if a subsequent checkpoint is interrupted.
 pub fn Store.retire_owner(mut db: Store, i: u64) needs { marrow.Core, marrow.Save } {
+    db.settle_factory(i, true, true)
     if db.sleep.starts.contains(db.machines[i].pos) && !db.revoke_seal() { db.pause_clock() }
     db.forget(i)
 }

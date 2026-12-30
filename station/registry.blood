@@ -21,6 +21,7 @@ pub struct Store {
     pub pending_loads: Map<Chunk, u8>
     pub deadlines: Alarms
     pub sleep: Dormancy
+    pub factory: FactoryBridge
     pub menus: Vec<Viewer>
     pub devices: Catalog
     pub dirty: bool
@@ -33,7 +34,7 @@ pub fn new_store() -> Store {
     Store {
         now: 0u64, machines: [], positions: Map.new<Location, u64>(),
         chunks: Map.new<Chunk, Vec<Location>>(), chunk_seq: 0u64, pending_loads: Map.new<Chunk, u8>(),
-        deadlines: Alarms.new(), sleep: Dormancy.new(),
+        deadlines: Alarms.new(), sleep: Dormancy.new(), factory: FactoryBridge.new(),
         menus: [], devices: blank_catalog(), dirty: false, blocked: false,
         checkpoint: NEVER, bank: 0u8,
     }
@@ -159,6 +160,7 @@ pub fn Store.attach_checked(mut db: Store, i: u64, mut verified: bool) -> Attach
         if !db.sleep.checked && db.sleep.starts.contains(p) && marrow.WorldRead.server_tick_state().is_none() {
             return .Waiting
         }
+        db.settle_factory(i, true, false)
         db.resume_work(i, mut verified)
         db.machines[i].check_owner = false
     }

@@ -1,0 +1,391 @@
+namespace charginggadgets
+
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 FloorIsGround
+//
+// Self-contained Pulse v0.3.0 (`op13..op15`) FactorySubgraph bridge for unloaded
+// Charging Stations. Enables cross-mod offscreen FE reception (e.g. from unloaded
+// Powah generators/cables/cells) and direct item charging across chunk seams with
+// strict single-FE conservation and zero-duplication `CLAIM_ONLY | DETACH` break guards.
+
+priv const PROTO_VERSION: u16 = 1u16
+priv const OP_PING_STATUS: u16 = 1u16
+priv const OP_FACTORY_SUBGRAPH_UPSERT: u16 = 13u16
+priv const OP_FACTORY_SUBGRAPH_SETTLE: u16 = 14u16
+priv const OP_FACTORY_SUBGRAPH_REMOVE: u16 = 15u16
+
+priv const STATUS_OK: u16 = 0u16
+priv const FEAT_TYPED_FACTORY_ISLANDS: u16 = 1u16 << 7u16
+
+priv const ISLAND_FLAG_OFFSCREEN_ELIGIBLE: u16 = 1u16 << 0u16
+priv const SETTLE_FLAG_RESPECT_FREEZE: u16 = 1u16 << 0u16
+priv const SETTLE_FLAG_DETACH: u16 = 1u16 << 1u16
+priv const SETTLE_FLAG_CLAIM_ONLY: u16 = 1u16 << 2u16
+priv const RESP_FLAG_COMPLETED: u8 = 1u8 << 0u8
+
+priv const DOMAIN_ENERGY: u8 = 2u8
+priv const RES_ENERGY: u64 = 1u64
+priv const SLOT_ENERGY: u8 = 4u8
+priv const NODE_ENABLED: u8 = 1u8 << 0u8
+priv const EDGE_ENABLED: u8 = 1u8 << 0u8
+priv const FILTER_NONE: u8 = 0u8
+priv const PORT_RECEIVE: u8 = 1u8 << 1u8
+
+priv const ENERGY_NODE_ID: u64 = 1u64
+priv const ITEM_NODE_ID: u64 = 2u64
+priv const FACTORY_MAX_TICKS: u64 = 172_800u64
+priv const FACTORY_MAX_EVENTS: u32 = 65_536u32
+
+@derive(Copy, Eq)
+pub struct ParkedStation {
+    pub id: u64
+    pub rev: u64
+    pub pos: Location
+    pub has_item_node: bool
+    pub init_stored: u64
+    pub init_demand: u64
+}
+
+pub struct FactoryBridge {
+    pub probed: bool
+    pub enabled: bool
+    pub svc: u64
+    pub next_id: u64
+    pub parked: Map<Location, ParkedStation>
+}
+
+pub fn FactoryBridge.new() -> FactoryBridge {
+    FactoryBridge {
+        probed: false,
+        enabled: false,
+        svc: 0u64,
+        next_id: 1u64,
+        parked: Map.new<Location, ParkedStation>(),
+    }
+}
+
+pub fn FactoryBridge.probe(mut fb: FactoryBridge) -> bool needs { marrow.Core } {
+    if fb.probed { return fb.enabled }
+    fb.probed = true
+    let .Some(svc) = resolve_clock_service() else { return false }
+    let req: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+    let resp: [u8; 24] = [0u8; 24]
+    let n = marrow.Core.service_call(svc, OP_PING_STATUS, req, mut resp)
+    if n < 24i64 || wire.get_u16_le(resp, 0u64) != PROTO_VERSION
+        || wire.get_u16_le(resp, 2u64) != STATUS_OK {
+        return false
+    }
+    if (wire.get_u16_le(resp, 10u64) & FEAT_TYPED_FACTORY_ISLANDS) == 0u16 { return false }
+    fb.svc = svc
+    fb.enabled = true
+    true
+}
+
+priv fn remove_station_remote(svc: u64, id: u64) needs { marrow.Core } {
+    if svc == 0u64 { return }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u16_le(mut req, 0u64, PROTO_VERSION)
+    wire.put_u16_le(mut req, 2u64, 0u16)
+    wire.put_u64_le(mut req, 4u64, id)
+    let resp: [u8; 8] = [0u8; 8]
+    let _ = marrow.Core.service_call(svc, OP_FACTORY_SUBGRAPH_REMOVE, req, mut resp)
+}
+
+pub fn encode_station_upsert(
+    id: u64,
+    rev: u64,
+    p: Location,
+    stored: u64,
+    demand: u64,
+    with_item_node: bool,
+) -> Vec<u8> {
+    let node_count: u64 = if with_item_node { 2u64 } else { 1u64 }
+    let edge_count: u64 = if with_item_node { 1u64 } else { 0u64 }
+    // Header(28) + Nodes(node_count * (20 + 48)) + Edges(edge_count * 56) + 6 Ports(6 * 60)
+    let total: u64 = 28u64 + node_count * 68u64 + edge_count * 56u64 + 360u64
+    let out = Vec.filled<u8>(total, 0u8)
+    let s = out.view_of_mut()
+
+    wire.put_u16_le(mut s, 0u64, PROTO_VERSION)
+    wire.put_u16_le(mut s, 2u64, ISLAND_FLAG_OFFSCREEN_ELIGIBLE)
+    wire.put_u64_le(mut s, 4u64, id)
+    wire.put_u64_le(mut s, 12u64, rev)
+    wire.put_u16_le(mut s, 20u64, node_count.to_u16())
+    wire.put_u16_le(mut s, 22u64, edge_count.to_u16())
+    wire.put_u16_le(mut s, 24u64, 6u16)
+
+    // Node 0: Station internal FE buffer
+    let pos: u64 = 28u64
+    wire.put_u64_le(mut s, pos, ENERGY_NODE_ID)
+    s[pos + 12u64] = NODE_ENABLED
+    wire.put_u16_le(mut s, pos + 14u64, 1u16)
+    pos += 20u64
+
+    wire.put_u16_le(mut s, pos, 0u16)
+    s[pos + 2u64] = SLOT_ENERGY
+    s[pos + 3u64] = DOMAIN_ENERGY
+    wire.put_u64_le(mut s, pos + 8u64, RES_ENERGY)
+    wire.put_u64_le(mut s, pos + 16u64, stored)
+    wire.put_u64_le(mut s, pos + 24u64, CAPACITY)
+    wire.put_u64_le(mut s, pos + 32u64, RES_ENERGY)
+    pos += 48u64
+
+    // Optional Node 1: Inserted chargeable item sink
+    if with_item_node {
+        wire.put_u64_le(mut s, pos, ITEM_NODE_ID)
+        s[pos + 12u64] = NODE_ENABLED
+        wire.put_u16_le(mut s, pos + 14u64, 1u16)
+        pos += 20u64
+
+        wire.put_u16_le(mut s, pos, 0u16)
+        s[pos + 2u64] = SLOT_ENERGY
+        s[pos + 3u64] = DOMAIN_ENERGY
+        wire.put_u64_le(mut s, pos + 8u64, RES_ENERGY)
+        wire.put_u64_le(mut s, pos + 16u64, 0u64)
+        wire.put_u64_le(mut s, pos + 24u64, demand)
+        wire.put_u64_le(mut s, pos + 32u64, RES_ENERGY)
+        pos += 48u64
+
+        // Internal edge: Station Energy -> Item Sink at exact DELIVERY (2500 FE/t)
+        wire.put_u64_le(mut s, pos, ENERGY_NODE_ID)
+        wire.put_u64_le(mut s, pos + 8u64, ITEM_NODE_ID)
+        wire.put_u64_le(mut s, pos + 16u64, DELIVERY)
+        wire.put_u64_le(mut s, pos + 24u64, 1u64) // src slot 0
+        wire.put_u64_le(mut s, pos + 32u64, 1u64) // dst slot 0
+        wire.put_u32_le(mut s, pos + 40u64, 1u32) // interval 1t
+        wire.put_u32_le(mut s, pos + 44u64, 0u32)
+        wire.put_i32_le(mut s, pos + 48u64, 0i32)
+        s[pos + 52u64] = DOMAIN_ENERGY
+        s[pos + 53u64] = FILTER_NONE
+        s[pos + 54u64] = EDGE_ENABLED
+        s[pos + 55u64] = 0u8
+        pos += 56u64
+    }
+
+    // 6 physical DOMAIN_ENERGY RECEIVE ports on Node 0
+    for face in 0u8..6u8 {
+        wire.put_u64_le(mut s, pos, ENERGY_NODE_ID)
+        wire.put_i32_le(mut s, pos + 8u64, p.dim)
+        wire.put_i32_le(mut s, pos + 12u64, p.x)
+        wire.put_i32_le(mut s, pos + 16u64, p.y)
+        wire.put_i32_le(mut s, pos + 20u64, p.z)
+        wire.put_u64_le(mut s, pos + 24u64, CAPACITY)
+        wire.put_u64_le(mut s, pos + 32u64, 1u64)
+        wire.put_u32_le(mut s, pos + 40u64, 1u32)
+        wire.put_u32_le(mut s, pos + 44u64, 0u32)
+        wire.put_i32_le(mut s, pos + 48u64, 0i32)
+        s[pos + 52u64] = face
+        s[pos + 53u64] = PORT_RECEIVE
+        s[pos + 54u64] = DOMAIN_ENERGY
+        s[pos + 55u64] = FILTER_NONE
+        s[pos + 56u64] = 0u8
+        pos += 60u64
+    }
+    move out
+}
+
+@derive(Copy, Eq)
+pub struct SettledStation {
+    pub settled_world_tick: u64
+    pub after_stored: u64
+    pub charged_item: u64
+    pub external_received: u64
+}
+
+pub fn decode_station_settle(src: [u8], parked: ParkedStation, claim_only: bool) -> Option<SettledStation> {
+    if src.len() < 48u64 || wire.get_u16_le(src, 0u64) != PROTO_VERSION { return .None }
+    if wire.get_u16_le(src, 2u64) != STATUS_OK { return .None }
+    let expected_nodes: u64 = if parked.has_item_node { 2u64 } else { 1u64 }
+    let expected_phases: u64 = if parked.has_item_node { 1u64 } else { 0u64 }
+    let node_count = wire.get_u16_le(src, 4u64).to_u64()
+    let delta_count = wire.get_u16_le(src, 6u64).to_u64()
+    let phase_count = wire.get_u16_le(src, 8u64).to_u64()
+    let sflags = src[10u64]
+    if !claim_only && (sflags & RESP_FLAG_COMPLETED) == 0u8 { return .None }
+    if node_count != expected_nodes || phase_count != expected_phases { return .None }
+
+    let settled_world_tick = wire.get_u64_le(src, 12u64)
+    let pos: u64 = 48u64
+    if delta_count > (src.len() - pos) / 24u64 { return .None }
+    let net_fe: i64 = 0i64
+    for di in 0u64..delta_count {
+        let doff = pos + di * 24u64
+        if src[doff] == DOMAIN_ENERGY && wire.get_u64_le(src, doff + 8u64) == RES_ENERGY
+            && wire.get_u32_le(src, doff + 4u64) == 0u32 {
+            net_fe = wire.get_u64_le(src, doff + 16u64).to_i64()
+        }
+    }
+    pos += delta_count * 24u64
+    if phase_count > (src.len() - pos) / 4u64 { return .None }
+    pos += phase_count * 4u64
+
+    let seen_energy = false
+    let seen_item = false
+    let after_stored = 0u64
+    let charged_item = 0u64
+    for _ in 0u64..node_count {
+        if src.len() - pos < 40u64 { return .None }
+        let nid = wire.get_u64_le(src, pos)
+        let sc = wire.get_u16_le(src, pos + 12u64).to_u64()
+        let rc = wire.get_u16_le(src, pos + 14u64).to_u64()
+        pos += 16u64
+        if sc != 1u64 || rc != 0u64 { return .None }
+        let slot_id = wire.get_u16_le(src, pos)
+        let domain = src[pos + 2u64]
+        let key = wire.get_u64_le(src, pos + 8u64)
+        let amount = wire.get_u64_le(src, pos + 16u64)
+        pos += 24u64
+        if slot_id != 0u16 || domain != DOMAIN_ENERGY || key != RES_ENERGY { return .None }
+        if nid == ENERGY_NODE_ID {
+            if seen_energy { return .None }
+            seen_energy = true
+            after_stored = amount
+        } else if nid == ITEM_NODE_ID && parked.has_item_node {
+            if seen_item { return .None }
+            seen_item = true
+            charged_item = amount
+        } else {
+            return .None
+        }
+    }
+    if pos != src.len() || !seen_energy || (parked.has_item_node && !seen_item) { return .None }
+    if net_fe < 0i64 || after_stored > CAPACITY || charged_item > parked.init_demand { return .None }
+    let ext = net_fe.to_u64()
+    // Strict single-FE conservation: after_stored + charged_item == init_stored + ext.
+    if after_stored > NEVER - charged_item || parked.init_stored > NEVER - ext { return .None }
+    if after_stored + charged_item != parked.init_stored + ext { return .None }
+    .Some(SettledStation { settled_world_tick, after_stored, charged_item, external_received: ext })
+}
+
+pub fn Store.park_factory(mut db: Store, i: u64) needs { marrow.Core } {
+    if !db.sleep.enabled || !db.sleep.active() { return }
+    if db.machines[i].loaded || db.machines[i].viewers != 0u64 { return }
+    let p = db.machines[i].pos
+    if db.factory.parked.contains(p) { return }
+    let demand = db.machines[i].limit - db.machines[i].energy
+    if db.machines[i].tank.stored >= CAPACITY && demand == 0u64 { return }
+    if !db.factory.probe() { return }
+
+    // Only model the item sink inside the FactorySubgraph when the station has
+    // no local fuel; when local fuel is present, Dormancy's closed-form advance()
+    // handles fuel + charging after FactorySubgraph credits external FE received.
+    let has_local_fuel = db.machines[i].tank.prepaid > 0u64 || db.machines[i].fuel.count > 0u64
+    let with_item_node = !has_local_fuel && demand > 0u64
+    let id = db.factory.next_id
+    db.factory.next_id += 1u64
+    let req = encode_station_upsert(id, 1u64, p, db.machines[i].tank.stored, demand, with_item_node)
+    let resp: [u8; 32] = [0u8; 32]
+    let n = marrow.Core.service_call(db.factory.svc, OP_FACTORY_SUBGRAPH_UPSERT, req.view_of(), mut resp)
+    if n != 20i64 || wire.get_u16_le(resp, 0u64) != PROTO_VERSION
+        || wire.get_u16_le(resp, 2u64) != STATUS_OK {
+        remove_station_remote(db.factory.svc, id)
+        return
+    }
+    let _ = db.factory.parked.insert(p, ParkedStation {
+        id,
+        rev: 1u64,
+        pos: p,
+        has_item_node: with_item_node,
+        init_stored: db.machines[i].tank.stored,
+        init_demand: if with_item_node { demand } else { 0u64 },
+    })
+}
+
+pub fn Store.settle_factory(mut db: Store, i: u64, detach: bool, claim_only: bool) needs { marrow.Core } {
+    let p = db.machines[i].pos
+    let .Some(parked) = db.factory.parked.remove(p) else { return }
+    if !db.factory.enabled || db.factory.svc == 0u64 { return }
+    let flags: u16 = SETTLE_FLAG_RESPECT_FREEZE
+    if detach { flags |= SETTLE_FLAG_DETACH }
+    if claim_only { flags |= SETTLE_FLAG_CLAIM_ONLY }
+    let req: [u8; 32] = [0u8; 32]
+    wire.put_u16_le(mut req, 0u64, PROTO_VERSION)
+    wire.put_u16_le(mut req, 2u64, flags)
+    wire.put_u64_le(mut req, 4u64, parked.id)
+    wire.put_u64_le(mut req, 12u64, if claim_only { 0u64 } else { FACTORY_MAX_TICKS })
+    wire.put_u32_le(mut req, 20u64, if claim_only { 0u32 } else { FACTORY_MAX_EVENTS })
+    wire.put_u64_le(mut req, 24u64, parked.rev)
+
+    let resp = [0u8; 1024]
+    let n = marrow.Core.service_call(db.factory.svc, OP_FACTORY_SUBGRAPH_SETTLE, req, mut resp)
+    if n < 48i64 || n > 1024i64 {
+        remove_station_remote(db.factory.svc, parked.id)
+        return
+    }
+    let .Some(settled) = decode_station_settle(resp[0u64..n.to_u64()], parked, claim_only) else {
+        remove_station_remote(db.factory.svc, parked.id)
+        return
+    }
+
+    // Verify no concurrent mutation occurred while unloaded.
+    let cur_demand = db.machines[i].limit - db.machines[i].energy
+    if db.machines[i].tank.stored != parked.init_stored
+        || (parked.has_item_node && cur_demand != parked.init_demand) {
+        remove_station_remote(db.factory.svc, parked.id)
+        return
+    }
+
+    let changed = settled.after_stored != parked.init_stored || settled.charged_item > 0u64
+    if changed {
+        if settled.charged_item > 0u64 {
+            if !charge_patch(mut db.machines[i].device, db.machines[i].energy + settled.charged_item, db.machines[i].limit) {
+                remove_station_remote(db.factory.svc, parked.id)
+                return
+            }
+            db.machines[i].energy += settled.charged_item
+        }
+        db.machines[i].tank.stored = settled.after_stored
+        db.machines[i].touch()
+        db.changed()
+        if !db.sleep.reported {
+            db.sleep.reported = true
+            marrow.Core.log(.Info, "Charging Gadgets settled first unloaded interval")
+        }
+    }
+
+    // Prevent Dormancy from double-simulating item charging already performed by FactorySubgraph.
+    if parked.has_item_node {
+        if detach {
+            let _ = db.sleep.starts.remove(p)
+        } else if settled.settled_world_tick > 0u64 && db.sleep.starts.contains(p) {
+            let _ = db.sleep.starts.insert(p, settled.settled_world_tick)
+        }
+    }
+
+    if !detach {
+        // Re-park with fresh snapshot if still unloaded and not saturated.
+        let next_demand = db.machines[i].limit - db.machines[i].energy
+        if db.machines[i].tank.stored < CAPACITY || (parked.has_item_node && next_demand > 0u64) {
+            if parked.has_item_node && settled.charged_item > 0u64 {
+                // Node 1's capacity shrank as the item charged; replace cleanly via remove+park.
+                remove_station_remote(db.factory.svc, parked.id)
+                db.park_factory(i)
+            } else {
+                let updated = parked
+                updated.init_stored = db.machines[i].tank.stored
+                let _ = db.factory.parked.insert(p, updated)
+            }
+        } else {
+            remove_station_remote(db.factory.svc, parked.id)
+        }
+    }
+}
+
+pub fn Store.checkpoint_factories(mut db: Store) needs { marrow.Core } {
+    if db.factory.parked.is_empty() { return }
+    let locs = db.factory.parked.keys()
+    for p in locs {
+        if db.positions.lookup(p) is .Some(i) {
+            db.settle_factory(i, false, false)
+        }
+    }
+}
+
+pub fn Store.discard_all_factories(mut db: Store) needs { marrow.Core } {
+    let locs = db.factory.parked.keys()
+    for p in locs {
+        if db.factory.parked.remove(p) is .Some(parked) {
+            remove_station_remote(db.factory.svc, parked.id)
+        }
+    }
+}

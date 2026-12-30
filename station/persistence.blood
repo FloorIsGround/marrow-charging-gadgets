@@ -206,6 +206,7 @@ pub fn checkpoint(mut db: Store) -> bool needs { marrow.Core, marrow.Save, marro
             db.plan(i, false)
         }
     }
+    db.checkpoint_factories()
     if !db.dirty && db.sleep.starts.is_empty() { return true }
     // WorldSave also runs before the first and after the last tick. Never
     // sample an uninitialized or torn-down clock. Seal only completed steps.
