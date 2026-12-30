@@ -664,3 +664,66 @@ test "a closed resident at save can start the next process away, but an open sta
         marrow.sim_close(move s)
     }
 }
+
+test "a resident column can still lack the station section without losing the owner" {
+    // SimHost loads whole columns. Temporarily narrow its readable Y range
+    // to model a partial mirror. Only get_blocks distinguishes a missing
+    // section from a real replacement with air.
+    for result in ["retry", "later load", "air"] {
+        let s = marrow.sim_new()
+        let m = test_queued(6u64)
+        m.pos = Location { dim: 0i32, x: 1072i32, y: 200i32, z: -1008i32 }
+        m.price = 200000u64
+        m.fuel = plain(prim.id_hash_full("minecraft:coal_block"), 6u64)
+        let p = m.pos
+        let c = p.chunk()
+        let db = sleep_after_one(s, move m)
+        let items = marrow.port_endpoint_key(p.dim, p.x, p.y, p.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+        let power = marrow.port_endpoint_key(p.dim, p.x, p.y, p.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+        provide { marrow.SimHost(s) } {
+            for _ in 1u64..1040u64 { db.tick(true) }
+            present(s, 42u32, 61u64, db.now, 1000u64 + db.now, 23u64, true)
+            marrow.sim_set_chunk_loaded(s, p.dim, c.cx, c.cz, true)
+            let air = prim.id_hash_full("minecraft:air")
+            marrow.sim_set_block_meta(s, 0u32, .Some(marrow.BlockMeta {
+                block_hash: air, block_item_hash: air, clone_item_hash: air, fluid_hash: 0u64,
+                fluid_bucket_hash: 0u64, host_state_id: 0u32, light_emission: 0u8, flags: 0u8,
+            }))
+            let info = marrow.world_info_empty()
+            info.height = 128i32
+            marrow.sim_set_world_info(s, p.dim, info)
+            assert marrow.WorldRead.is_loaded(p.dim, c.cx, c.cz)
+            assert marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) == 0u32
+            let cell = [0u32]
+            assert marrow.WorldRead.get_blocks(p.dim, p.x, p.y, p.z, 1u32, 1u32, 1u32, mut cell) == 1u32
+            assert cell[0u64] == marrow.BLOCK_UNLOADED
+            db.observe_chunks()
+            assert db.positions.contains(p) && db.chunks.contains(c) && db.pending_loads.contains(c)
+            assert db.sleep.starts.contains(p) && db.machines[0u64].tank.stored == 625u64
+            assert !db.machines[0u64].loaded && db.deadlines.is_empty()
+            assert marrow.sim_port_get(s, items).is_none() && marrow.sim_port_get(s, power).is_none()
+            if result == "later load" {
+                for _ in 0u8..LOAD_ATTEMPTS { db.reconcile() }
+                assert !db.pending_loads.contains(c) && db.sleep.starts.contains(p)
+            }
+            info.height = 320i32
+            marrow.sim_set_world_info(s, p.dim, info)
+            if result == "air" {
+                marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, 0u32)
+                db.reconcile()
+                assert db.machines.is_empty() && db.sleep.starts.is_empty() && db.chunks.is_empty()
+                assert marrow.sim_port_get(s, items).is_none() && marrow.sim_port_get(s, power).is_none()
+            } else {
+                if result == "retry" { db.reconcile() } else { db.chunk_event(c, true) }
+                assert db.machines[0u64].loaded && db.sleep.starts.is_empty() && db.pending_loads.is_empty()
+                assert marrow.sim_port_get(s, items).is_some() && marrow.sim_port_get(s, power).is_some()
+                db.chunk_event(c, true)
+                db.tick(false)
+                assert db.sleep.active() && db.machines.len() == 1u64
+                assert db.machines[0u64].tank.stored == 650000u64
+                assert db.machines[0u64].tank.prepaid == 150000u64 && db.machines[0u64].fuel.count == 2u64
+            }
+        }
+        marrow.sim_close(move s)
+    }
+}

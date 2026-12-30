@@ -1,6 +1,14 @@
 # Verification
 
-These checks target Charging Gadgets **0.2.0** for Minecraft 26.4.1 and Blood 0.0.26. The minimum Marrow SDK is 0.3.25. All game scenarios use disposable worlds. The test scripts emit scenarios and fixtures on demand. The playable package is [station](../station).
+These checks use Minecraft 26.4.1 and Blood 0.0.26. The minimum Marrow SDK is 0.3.25. All game scenarios use disposable worlds. The test scripts emit scenarios and fixtures on demand. The playable package is [station](../station). Unless a section names another version, the recorded results are for Charging Gadgets 0.2.0.
+
+## 0.2.1 station recovery
+
+A chunk can enter the mirror before the section containing a station. In 0.2.0 a read at that point could return air and erase the saved owner. Version 0.2.1 waits for the section before deciding whether the block was replaced. It cannot recover an owner already removed from a save. The [regression test](../station/dormancy_tests.blood) models an unreadable section, a later load after retries end and a real replacement with air. It failed on 0.2.0. All 57 tests passed under both Blood and Marrow with SDKs 0.3.25 and 0.3.26. Strict native fuzzing on 0.3.26 passed 120,000 steps each with and without the optional clock.
+
+In a dedicated Marrow 0.3.26 test, an external meter filled 256 stations across 16 chunks with six coal blocks each. After 16 loaded steps, the columns stayed outside the mirror for 1,024 running steps. The meter confirmed that all 256 energy ports were absent before reloading. The first frozen read after reloading found 650,000 FE and two unlit blocks in every station. After another 240 steps each held 800,000 FE, with the fifth piece lit and the sixth removable. The next step brought the field total to 204,960,000 FE.
+
+A second run measured 11 reloads with an external observer. Six times it saw a loaded column with the station section still missing. The single-block read returned air while the one-cell bulk read reported `BLOCK_UNLOADED`. In all six cases the next frozen check found the station, both item slots and the expected FE. The final totals matched the first run.
 
 ## Local checks
 

@@ -6,7 +6,7 @@ sdk="${MARROW_SDK:-$(marrow sdk path)}"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 python3 host/check_sources.py
-marrow check . --sandbox --strict-wiring --check-textures
+marrow check station --sandbox --strict-wiring --check-textures
 # The compiler needs the SDK packages as workspace members. Keep the
 # installed SDK untouched and resolve the manifest in this temporary copy.
 cp -R "$sdk" "$tmp/ws"

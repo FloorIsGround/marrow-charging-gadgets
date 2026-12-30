@@ -15,7 +15,7 @@ if [[ $mode == upgrade && ! -f "$baseline/marrow.blood" ]] || [[ $mode != upgrad
     echo "Supply the previous station package only for the upgrade check." >&2
     exit 2
 fi
-checks=(--restart-expect-log 'Charging Gadgets 0.2.0 initialized')
+checks=(--restart-expect-log 'Charging Gadgets 0.2.1 initialized')
 finish=()
 before=(--with-host "$4")
 after=(--with-host "$4")

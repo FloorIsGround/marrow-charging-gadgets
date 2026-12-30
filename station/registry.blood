@@ -149,8 +149,12 @@ pub fn Store.attach_checked(mut db: Store, i: u64, mut verified: bool) -> Attach
     if db.machines[i].check_owner {
         let c = p.chunk()
         if !marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz) { return .Waiting }
-        let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
-        let .Some(meta) = marrow.WorldRead.block_meta(state) else { return .Waiting }
+        // A column can arrive over several mirror drains. get_block returns
+        // air for missing sections, which would retire a real station.
+        let cell = [marrow.BLOCK_UNLOADED]
+        if marrow.WorldRead.get_blocks(p.dim, p.x, p.y, p.z, 1u32, 1u32, 1u32, mut cell) != 1u32
+            || cell[0u64] == marrow.BLOCK_UNLOADED { return .Waiting }
+        let .Some(meta) = marrow.WorldRead.block_meta(cell[0u64]) else { return .Waiting }
         if meta.block_hash != prim.id_hash_full(STATION) { return .Replaced }
         if !db.sleep.checked && db.sleep.starts.contains(p) && marrow.WorldRead.server_tick_state().is_none() {
             return .Waiting

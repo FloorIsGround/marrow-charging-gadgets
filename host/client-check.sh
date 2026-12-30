@@ -25,7 +25,7 @@ if [[ -f "$source" && $source == *.clot ]]; then
 fi
 gen=$test_name
 params=()
-checks=(--expect-log 'Charging Gadgets 0.2.0 initialized')
+checks=(--expect-log 'Charging Gadgets 0.2.1 initialized')
 expect=standalone
 wake=0
 fail=0

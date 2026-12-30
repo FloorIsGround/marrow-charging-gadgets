@@ -37,6 +37,6 @@ marrow-fleet run --marrow-runtime "${MARROW_FLEET_RUNTIME:-0.3.25}" --hosts "$ho
  --restart-cmd 'execute if block 4 200 2 charginggadgets:charging_station[facing=north,active=false] run say CG_BLOCK_RESTORED' \
  --restart-cmd 'execute if block 4 203 2 minecraft:gold_block run say CG_MARKER_RESTORED' \
  --restart-cmd 'execute unless data block 4 201 2 Items[0] run say CG_INPUT_EMPTY' \
- --expect-log 'Charging Gadgets 0.2.0 initialized' --expect-log '[Server] CG_INPUT_DEBIT' --expect-log '[Server] CG_COMPLETE' --expect-log 'CG_METER_STORED_20000' \
+ --expect-log 'Charging Gadgets 0.2.1 initialized' --expect-log '[Server] CG_INPUT_DEBIT' --expect-log '[Server] CG_COMPLETE' --expect-log 'CG_METER_STORED_20000' \
  --restart-expect-log '[Server] CG_BLOCK_RESTORED' --restart-expect-log '[Server] CG_MARKER_RESTORED' --restart-expect-log '[Server] CG_INPUT_EMPTY' --restart-expect-log 'CG_METER_STORED_20000 tick=1.' --restart-forbid-log 'CG_METER read' \
  --forbid-log 'CG_METER read' --forbid-log 're:(?i)(quarantined mod|HOOK_REENTRY_SKIPPED|sandbox violation|charging station save (failed|unreadable)|failed to parse|error loading|unhandled exception|/ERROR\])' "${checks[@]}"
