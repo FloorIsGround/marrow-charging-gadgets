@@ -1,0 +1,114 @@
+namespace charginggadgets
+
+// Intentionally literal, independent one-tick oracle. Kept out of release code.
+pub fn reference_step(tank: Tank, price: u64, count: u64, demand: u64) -> Progress {
+    let p = Progress { tank, consumed: 0u64, charged: 0u64 }
+    let rate = PRODUCTION
+    while p.tank.stored < CAPACITY && rate > 0u64 {
+        if p.tank.prepaid == 0u64 {
+            if count == p.consumed || price == 0u64 { break }
+            p.consumed += 1u64
+            p.tank.prepaid = price
+            p.tank.original = price
+        }
+        let n = std.num.min(rate, std.num.min(p.tank.prepaid, CAPACITY - p.tank.stored))
+        rate -= n
+        p.tank.prepaid -= n
+        p.tank.stored += n
+        if p.tank.prepaid == 0u64 { p.tank.original = 0u64 }
+    }
+    p.charged = std.num.min(DELIVERY, std.num.min(demand, p.tank.stored))
+    p.tank.stored -= p.charged
+    if rate != PRODUCTION && p.tank.prepaid == 0u64 && count > p.consumed && price > 0u64 && p.tank.stored < CAPACITY {
+        p.consumed += 1u64
+        p.tank.prepaid = price
+        p.tank.original = price
+    }
+    p
+}
+
+pub fn reference(tank: Tank, price: u64, count: u64, demand: u64, elapsed: u64) -> Progress {
+    let p = Progress { tank, consumed: 0u64, charged: 0u64 }
+    for _ in 0u64..elapsed {
+        let next = reference_step(p.tank, price, count - p.consumed, demand - p.charged)
+        p.tank = next.tank
+        p.charged += next.charged
+        p.consumed += next.consumed
+    }
+    p
+}
+
+test "measured fuel prices, duration and charge rate" {
+    assert fuel_value(1600i32) == 20000u64
+    assert fuel_value(300i32) == 3750u64
+    assert fuel_value(150i32) == 1875u64
+    assert fuel_value(67i32) == 625u64
+    assert fuel_value(20000i32) == 250000u64
+    assert fuel_value(0i32) == 0u64
+    assert fuel_value(-1i32) == 0u64
+    assert fuel_value(1i32) == 12u64
+    let a = advance(empty_tank(), 20000u64, 2u64, 0u64, 1u64)
+    assert a.consumed == 1u64
+    assert a.tank.stored == 625u64 && a.tank.prepaid == 19375u64
+    let b = advance(a.tank, 20000u64, 1u64, 0u64, 31u64)
+    assert b.tank.prepaid == 20000u64 && b.tank.stored == 20000u64 && b.consumed == 1u64
+    let c = advance(b.tank, 0u64, 0u64, 500000u64, 1u64)
+    assert c.charged == 2500u64 && c.tank.stored == 18125u64
+}
+
+test "a 33 FE gap consumes 33 FE rather than an entire burn unit" {
+    let a = advance(empty_tank(), 20000u64, 64u64, 0u64, NEVER)
+    assert a.tank.stored == CAPACITY && a.consumed == 50u64
+    assert work_ticks(a.tank, 20000u64, 14u64, 0u64) == 0u64
+    let b = advance(a.tank, 20000u64, 14u64, 33u64, 1u64)
+    assert b.charged == 33u64 && b.consumed == 0u64 && b.tank.stored == CAPACITY - 33u64
+    let c = advance(b.tank, 20000u64, 14u64, 0u64, 1u64)
+    assert c.tank.stored == CAPACITY && c.tank.prepaid == 19967u64
+    let d = advance(c.tank, 20000u64, 13u64, 0u64, NEVER)
+    assert d.tank == c.tank && d.consumed == 0u64
+}
+
+@overflow(wrap)
+priv fn sample(mut seed: u64, n: u64) -> u64 {
+    seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+    (seed >> 17u64) % n
+}
+
+test "randomized catch-up, conservation, partition and exact sleep boundary" (seed: u64) {
+    let s = seed
+    for k in 0u64..640u64 {
+        let prices = [0u64, 12u64, 612u64, 625u64, 1875u64, 20000u64, 250000u64]
+        let price = prices[sample(mut s, prices.len())]
+        let count = sample(mut s, 65u64)
+        let stocked = sample(mut s, CAPACITY + 1u64)
+        let start = match k % 4u64 {
+            0u64 => CAPACITY, 1u64 => CAPACITY - sample(mut s, PRODUCTION),
+            2u64 => 0u64, _ => stocked,
+        }
+        let credit = if k % 3u64 == 0u64 { 0u64 } else { sample(mut s, 20000u64) }
+        let tank = Tank { stored: start, prepaid: credit, original: if credit == 0u64 { 0u64 } else { 20000u64 } }
+        let demand = match k % 5u64 {
+            0u64 => 0u64, 1u64 => sample(mut s, 2501u64), 2u64 => 1u64,
+            _ => sample(mut s, 1500000u64),
+        }
+        let n = sample(mut s, 415u64)
+        let a = advance(tank, price, count, demand, n)
+        let b = reference(tank, price, count, demand, n)
+        assert a == b
+        assert a.consumed <= count && a.tank.stored <= CAPACITY && a.charged <= demand
+        assert start + credit + a.consumed * price == a.charged + a.tank.stored + a.tank.prepaid
+        let finish = work_ticks(tank, price, count, demand)
+        let end = advance(tank, price, count, demand, finish)
+        assert end == advance(tank, price, count, demand, NEVER)
+        if finish > 0u64 { assert end != advance(tank, price, count, demand, finish - 1u64) }
+        let tail = advance(a.tank, price, count - a.consumed, demand - a.charged, NEVER)
+        assert tail.tank == end.tank && tail.charged + a.charged == end.charged
+        assert tail.consumed + a.consumed == end.consumed
+    }
+}
+
+test "huge elapsed and largest native fuel never overflow" {
+    let price = fuel_value(2147483647i32)
+    let p = advance(empty_tank(), price, 99u64, 0x7FFF_FFFF_FFFF_FFFFu64, NEVER)
+    assert p.charged == price * 99u64 && p.tank == empty_tank() && p.consumed == 99u64
+}

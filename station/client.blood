@@ -1,0 +1,73 @@
+namespace charginggadgets
+
+pub struct Client {
+    pub screen: Display
+    pub active: bool
+    pub next: u64
+}
+
+pub fn new_client() -> Client {
+    Client { screen: blank_display(), active: false, next: 0u64 }
+}
+
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
+    let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { return }
+    let data = Vec.filled<u8>(MAX_FRAME, 0u8)
+    for _ in 0u32..64u32 {
+        let .Some((_, n)) = marrow.Net.recv(marrow.channel_hash(UPDATES), mut data.view_of_mut()) else { break }
+        if n.to_u64() > MAX_FRAME { continue }
+        let .Some(screen) = decode_display(data.view_of()[0u64..n.to_u64()]) else { continue }
+        if screen.generation != lease.value.screen.generation {
+            lease.value.next = screen.sequence
+        } else if screen.sequence < lease.value.screen.sequence {
+            continue
+        }
+        lease.value.screen = move screen
+    }
+    marrow.state_release(move lease)
+}
+
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Input } {
+    let open = marrow.Ui.gui_screen_id() == SCREEN.to_u32()
+    let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { return }
+    if open && marrow.Input.action_just_pressed(marrow.ACTION_INVENTORY) {
+        let _ = marrow.Ui.close_local_screen()
+    }
+    if lease.value.active && !open { lease.value = new_client() }
+    lease.value.active = open
+    marrow.state_release(move lease)
+}
+
+pub fn to_gesture(slot: u8, a: marrow.SlotAction) -> Option<Gesture> needs { marrow.Ui } {
+    match a {
+        .None => .None,
+        .PickupAll | .PlaceAll => .Some(gesture(slot, .PickupLeft, 0i32)),
+        .PickupHalf | .PlaceOne => .Some(gesture(slot, .PickupRight, 0i32)),
+        .QuickMove => .Some(gesture(slot, .QuickMove, 0i32)),
+        .HotbarSwap { bar_slot } => .Some(gesture(slot, .SwapHotbar, bar_slot.to_i32())),
+        .Clone => .Some(gesture(slot, .CloneCreative, 0i32)),
+        .PickupAllMatching => .Some(gesture(slot, .PickupAll, 0i32)),
+        .Drop { full_stack } => {
+            .Some(gesture(slot, if full_stack { .ThrowAll } else { .ThrowOne }, 0i32))
+        },
+        .QuickCraft { drag_mode, slot_count } => {
+            if slot_count < 2u8 || slot_count > 38u8 || drag_mode < 1u8 || drag_mode > 3u8 { return .None }
+            let indices = [0u32; 38]
+            let n = marrow.Ui.drag_slots(mut indices)
+            if n != slot_count.to_u32() { return .None }
+            let g = gesture(slot, .QuickCraft, (drag_mode.to_i32() - 1i32) * 4i32)
+            for i in 0u64..n.to_u64() {
+                if indices[i] >= 38u32 { return .None }
+                g.drag.push(indices[i].to_u8())
+            }
+            .Some(move g)
+        },
+    }
+}
+
+pub fn Client.submit(mut c: Client, index: u64, action: marrow.SlotAction) needs { marrow.Ui, marrow.Net } {
+    if c.screen.generation == 0u32 || c.next == NEVER { return }
+    let .Some(g) = to_gesture(index.to_u8(), action) else { return }
+    let bytes = encode_click(c.screen.generation, c.next + 1u64, g)
+    if marrow.Net.send_server(marrow.channel_hash(CLICKS), bytes.view_of()) { c.next += 1u64 }
+}

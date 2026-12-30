@@ -1,0 +1,14 @@
+/build/
+/out/
+**/.blood/
+**/.marrow/
+*.bmod
+*.clot
+*.mcnt
+*.marrow
+*.jar
+*.zip
+*.log
+*.pyc
+__pycache__/
+.ruff_cache/

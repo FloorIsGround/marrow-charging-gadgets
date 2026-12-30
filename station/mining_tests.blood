@@ -1,0 +1,84 @@
+namespace charginggadgets
+
+priv fn sample_gadget(name: str, battery: [u8], fe: [u8]) -> Cargo {
+    let c = plain(prim.id_hash_full(name), 1u64)
+    let p = component.ComponentPatch.new()
+    p.set_key("mininggadgets:settings", [1u8, 19u8, 205u8])
+    p.set_key(BATTERY_KEY, battery)
+    p.set_key(component.KEY_ENERGY, fe)
+    c.patch = component.encode_patch(p)
+    c
+}
+
+test "only Mining Gadgets uses the battery override and blank tools have the base capacity" {
+    let s = marrow.sim_new()
+    let cat = blank_catalog()
+    provide { marrow.SimHost(s) } {
+        for name in ["mininggadgets:mininggadget", "mininggadgets:mininggadget_simple", "mininggadgets:mininggadget_fancy"] {
+            let key = prim.id_hash_full(name)
+            assert capacity(mut cat, plain(key, 1u64)) == MINING_BASE
+            let _ = cat.powered.insert(key, MINING_BASE)
+            for amount in [1000000i64, 2000000i64, 5000000i64, 10000000i64] {
+                let raw = component.encode_energy_i64(amount)
+                let fe = component.encode_energy_i64(amount - 33i64)
+                let tool = sample_gadget(name, raw.view_of(), fe.view_of())
+                let .Some(h) = live_stack(tool) else { assert false; return }
+                let .Some(o) = offer(mut cat, 0i32, 1u32, h) else { assert false; return }
+                assert o.limit == amount.to_u64()
+                let m = test_queued(1u64)
+                m.accept(move o, 1u64)
+                assert m.settle(1u64)
+                assert m.energy == amount.to_u64() && m.tank.stored == 592u64
+                let .Some(after) = component.decode_patch(m.device.patch.view_of()) else { assert false; return }
+                let .Some(cap) = after.get_payload(BATTERY_KEY) else { assert false; return }
+                let .Some(sibling) = after.get_payload("mininggadgets:settings") else { assert false; return }
+                assert std.bytes.eq(cap, raw.view_of()) && std.bytes.eq(sibling, [1u8, 19u8, 205u8])
+                assert after.has_key(component.KEY_BAR) && stored_energy(m.device) == .Some(m.limit)
+                let db = new_store()
+                let _ = db.add(move m)
+                let save_data = snapshot(db)
+                let .Some(saved) = restore(save_data.view_of()) else { assert false; return }
+                assert same_kind(saved.machines[0u64].device, db.machines[0u64].device)
+            }
+        }
+        let cap = component.encode_energy_i64(5000000i64)
+        let fe = component.encode_energy_i64(0i64)
+        let other = sample_gadget("example:drill", cap.view_of(), fe.view_of())
+        assert capacity(mut cat, other) == 0u64
+        let _ = cat.powered.insert(other.item, 600u64)
+        assert capacity(mut cat, other) == 600u64
+    }
+    marrow.sim_close(move s)
+}
+
+test "corrupt capacities, removed upgrades, malformed and overfull energy never gain charge" {
+    let s = marrow.sim_new()
+    let cat = blank_catalog()
+    let name = "mininggadgets:mininggadget"
+    let _ = cat.powered.insert(prim.id_hash_full(name), MINING_BASE)
+    let cap = component.encode_energy_i64(2000000i64)
+    let zero = component.encode_energy_i64(0i64)
+    provide { marrow.SimHost(s) } {
+        for amount in [-12i64, 0i64, 1i64, 999999i64, 3000000i64, 10000001i64, 2147483647i64] {
+            let raw = component.encode_energy_i64(amount)
+            let c = sample_gadget(name, raw.view_of(), zero.view_of())
+            assert capacity(mut cat, c) == 0u64
+            let .Some(h) = live_stack(c) else { assert false; return }
+            assert offer(mut cat, 0i32, 1u32, h).is_none()
+        }
+        let wrong_type = component.encode_energy_i32(2000000i32)
+        assert capacity(mut cat, sample_gadget(name, wrong_type.view_of(), zero.view_of())) == 0u64
+        assert capacity(mut cat, sample_gadget(name, [0u8, 3u8], zero.view_of())) == 0u64
+        let bad = sample_gadget(name, cap.view_of(), [4u8, 255u8])
+        assert stored_energy(bad).is_none()
+        let wrong_width = component.encode_energy_typed(1u8, 500u64)
+        assert stored_energy(sample_gadget(name, cap.view_of(), wrong_width.view_of())).is_none()
+        for amount in [-1i64, 2000001i64] {
+            let fe = component.encode_energy_i64(amount)
+            let tool = sample_gadget(name, cap.view_of(), fe.view_of())
+            let .Some(h) = live_stack(tool) else { assert false; return }
+            assert offer(mut cat, 0i32, 1u32, h).is_none()
+        }
+    }
+    marrow.sim_close(move s)
+}

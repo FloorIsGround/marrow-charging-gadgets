@@ -1,0 +1,36 @@
+{
+  "variants": {
+    "active=false,facing=north": {
+      "model": "charginggadgets:block/charging_station",
+      "y": 0
+    },
+    "active=false,facing=east": {
+      "model": "charginggadgets:block/charging_station",
+      "y": 90
+    },
+    "active=false,facing=south": {
+      "model": "charginggadgets:block/charging_station",
+      "y": 180
+    },
+    "active=false,facing=west": {
+      "model": "charginggadgets:block/charging_station",
+      "y": 270
+    },
+    "active=true,facing=north": {
+      "model": "charginggadgets:block/charging_station_active",
+      "y": 0
+    },
+    "active=true,facing=east": {
+      "model": "charginggadgets:block/charging_station_active",
+      "y": 90
+    },
+    "active=true,facing=south": {
+      "model": "charginggadgets:block/charging_station_active",
+      "y": 180
+    },
+    "active=true,facing=west": {
+      "model": "charginggadgets:block/charging_station_active",
+      "y": 270
+    }
+  }
+}

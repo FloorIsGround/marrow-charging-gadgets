@@ -1,0 +1,85 @@
+namespace station_burst
+
+// 130 alarms with one deadline exceed the 128-ID wire batch. Verify block
+// activity before ANY port query on step 64. A query itself settles work.
+priv struct Probe {
+    priv step: u64
+    priv phase: u32
+}
+
+priv fn fresh() -> Probe {
+    Probe { step: 0u64, phase: 0u32 }
+}
+
+priv fn phase_one(x: i32, z: i32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let row = [marrow.port_slot_view_empty()]
+    if marrow.WorldRead.port_slots_query(0i32, x, 200i32, z, prim.FACE_UP, marrow.PORT_DOMAIN_ENERGY, 0u32, mut row) != 1u32 { return false }
+    if row[0u64].amount != 0i64 { return false }
+    let coal = prim.id_hash_full("minecraft:coal")
+    marrow.WorldWrite.port_insert(0i32, x, 200i32, z, prim.FACE_UP, marrow.PORT_DOMAIN_ITEM, coal, 0u32, 2i64, false) == 2i64
+}
+
+priv fn state_matches(x: i32, z: i32, active: bool) -> bool needs { marrow.WorldRead } {
+    let state = marrow.WorldRead.get_block(0i32, x, 200i32, z)
+    let .Some(meta) = marrow.WorldRead.block_meta(state) else { return false }
+    if meta.block_hash != prim.id_hash_full("charginggadgets:charging_station") { return false }
+    let desired = if active { "true" } else { "false" }
+    marrow.WorldRead.block_state_with(state, "active", desired) == .Some(state)
+}
+
+priv fn complete(x: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let rows = [marrow.port_slot_view_empty(); 2]
+    if marrow.WorldRead.port_slots_query(0i32, x, 200i32, z, prim.FACE_UP, marrow.PORT_DOMAIN_ENERGY, 0u32, mut rows) != 1u32 { return false }
+    if rows[0u64].amount != 40000i64 || rows[0u64].resource_hash != marrow.PORT_ENERGY_RESOURCE_HASH { return false }
+    if marrow.WorldRead.port_slots_query(0i32, x, 200i32, z, prim.FACE_UP, marrow.PORT_DOMAIN_ITEM, 0u32, mut rows) != 2u32 { return false }
+    rows[0u64].amount == 0i64 && rows[1u64].amount == 0i64
+}
+
+priv fn verify(phase: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Core } {
+    for i in 0i32..130i32 {
+        let x = i % 13i32
+        let z = i / 13i32
+        let ok = if phase == 0u32 { phase_one(x, z) } else { state_matches(x, z, phase == 1u32) }
+        if !ok {
+            marrow.Core.log(.Error, "CG_BURST_ERROR phase=${phase} machine=${i}")
+            return false
+        }
+    }
+    if phase == 2u32 {
+        for i in 0i32..130i32 {
+            if !complete(i % 13i32, i / 13i32) {
+                marrow.Core.log(.Error, "CG_BURST_ERROR balance machine=${i}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn on_server_tick() needs { marrow.WorldRead, marrow.WorldWrite, marrow.Core } {
+    let .Some(l) = marrow.state_claim_server<Probe>(fresh) else { return }
+    defer marrow.state_release(move l)
+    if l.value.phase >= 3u32 || !marrow.WorldRead.is_loaded(0i32, 0i32, 0i32) { return }
+    let .Some(t) = marrow.WorldRead.server_tick_state() else { return }
+    if t.runs_normally {
+        if l.value.phase > 0u32 { l.value.step += 1u64 }
+        return
+    }
+    let state = marrow.WorldRead.get_block(0i32, 0i32, 204i32, 2i32)
+    let .Some(meta) = marrow.WorldRead.block_meta(state) else { return }
+    let phase = l.value.phase
+    let signals = ["minecraft:gold_block", "minecraft:lapis_block", "minecraft:diamond_block"]
+    let times = [0u64, 63u64, 64u64]
+    if meta.block_hash != prim.id_hash_full(signals[phase.to_u64()]) { return }
+    if times[phase.to_u64()] != l.value.step || !verify(phase) {
+        marrow.Core.log(.Error, "CG_BURST_ERROR failed phase=${phase} tick=${l.value.step}")
+        l.value.phase = 3u32
+        return
+    }
+    l.value.phase += 1u32
+    marrow.Core.log(.Info, "CG_BURST machines=130 tick=${l.value.step}.")
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<Probe>()
+}

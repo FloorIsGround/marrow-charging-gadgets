@@ -1,0 +1,96 @@
+namespace installed_meter
+
+// No patch edits, inventory commands or direct access to station state.
+// Three real tools arrive through the modification table and the menu.
+// Supply a known surplus, then sample components through the public ports.
+priv struct Meter {
+    priv phase: u32
+    priv steps: i64
+}
+
+priv fn empty() -> Meter {
+    Meter { phase: 0u32, steps: 0i64 }
+}
+
+priv fn limit(x: i32) -> i64 {
+    if x == 0i32 { return 2000000i64 }
+    if x == 2i32 { return 5000000i64 }
+    10000000i64
+}
+
+priv fn check(x: i32, finish: bool) -> u32 needs { marrow.WorldRead } {
+    let wanted = if x == 0i32 { prim.id_hash_full("mininggadgets:mininggadget") }
+        else if x == 2i32 { prim.id_hash_full("mininggadgets:mininggadget_simple") }
+        else { prim.id_hash_full("mininggadgets:mininggadget_fancy") }
+    let row = [marrow.port_slot_view_empty(); 2]
+    let face = prim.FACE_EAST
+    if marrow.WorldRead.port_slots_query(0i32, x, 64i32, 4i32, face, marrow.PORT_DOMAIN_ENERGY, 0u32, mut row) != 1u32 { return 1u32 }
+    if row[0u64].resource_hash != marrow.PORT_ENERGY_RESOURCE_HASH || row[0u64].amount != (if finish { 33i64 } else { 0i64 }) { return 2u32 }
+    if marrow.WorldRead.port_slots_query(0i32, x, 64i32, 4i32, face, marrow.PORT_DOMAIN_ITEM, 0u32, mut row) != 2u32 { return 3u32 }
+    let tool = row[1u64]
+    if row[0u64].amount != 0i64 || tool.resource_hash != wanted || tool.amount != 1i64 { return 4u32 }
+    let raw = [0u8; 8192]
+    let n = marrow.WorldRead.component_export(tool.meta_id, mut raw)
+    if n <= 0i64 || n.to_u64() > raw.len() { return 5u32 }
+    let .Some(patch) = component.decode_patch(raw[0u64..n.to_u64()]) else { return 6u32 }
+    let .Some(battery) = patch.get_payload("mininggadgets:energy_capacity") else { return 7u32 }
+    let bound = component.encode_energy_i64(limit(x))
+    if !std.bytes.eq(battery, bound.view_of()) { return 8u32 }
+    if finish && !patch.has_key(component.KEY_BAR) { return 9u32 }
+    if patch.get_payload(component.KEY_ENERGY) is .Some(fe) {
+        if finish && !std.bytes.eq(fe, bound.view_of()) { return 10u32 }
+        if !finish && component.decode_energy_i64(fe) != .Some(0i64) { return 11u32 }
+    } else if finish { return 12u32 }
+    0u32
+}
+
+priv fn sample(finish: bool) -> bool needs { marrow.Core, marrow.WorldRead } {
+    for x in [0i32, 2i32, 4i32] {
+        let code = check(x, finish)
+        if code != 0u32 {
+            marrow.Core.log(.Error, "CG_CELL_REJECT finish=${finish} x=${x} code=${code}")
+            return false
+        }
+        if finish { marrow.Core.log(.Info, "CG_CELL_CHARGED fe=${limit(x)} remainder=33") }
+    }
+    true
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(l) = marrow.state_claim_server<Meter>(empty) else { return }
+    defer marrow.state_release(move l)
+    if l.value.phase == 2u32 || !marrow.WorldRead.is_loaded(0i32, 0i32, 0i32) { return }
+    let .Some(t) = marrow.WorldRead.server_tick_state() else { return }
+    if l.value.phase == 0u32 {
+        if t.runs_normally { return }
+        let .Some(signal) = marrow.WorldRead.block_meta(marrow.WorldRead.get_block(0i32, 7i32, 64i32, 4i32)) else { return }
+        if signal.block_hash != prim.id_hash_full("minecraft:gold_block") { return }
+        if !sample(false) { l.value.phase = 2u32; return }
+        l.value.phase = 1u32
+        marrow.Core.log(.Info, "CG_CELLS_INSTALLED")
+    } else if t.runs_normally {
+        l.value.steps += 1i64
+    } else {
+        if l.value.steps == 4040i64 {
+            l.value.phase = 2u32
+            if sample(true) { marrow.Core.log(.Info, "CG_CELLS_VERIFIED") }
+        }
+        return
+    }
+    if l.value.steps % 200i64 != 0i64 { return }
+    for x in [0i32, 2i32, 4i32] {
+        let sent = l.value.steps * 2500i64
+        if sent >= limit(x) { continue }
+        let supply = if sent + 500000i64 == limit(x) { 500033i64 } else { 500000i64 }
+        let n = marrow.WorldWrite.port_insert(0i32, x, 64i32, 4i32, prim.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ENERGY_RESOURCE_HASH, 0u32, supply, false)
+        if n != supply {
+            marrow.Core.log(.Error, "CG_CELL_REJECT x=${x} supplied=${n} expected=${supply}")
+            l.value.phase = 2u32
+            return
+        }
+    }
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<Meter>()
+}

@@ -1,0 +1,99 @@
+namespace charginggadgets
+
+// All amounts are FE. The only rounding is in pricing a furnace fuel item.
+// In particular a nearly-full buffer does not discard a partial generator tick.
+pub const CAPACITY: u64 = 1_000_000u64
+pub const PRODUCTION: u64 = 625u64
+pub const DELIVERY: u64 = 2_500u64
+pub const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+@derive(Copy, Eq)
+pub struct Tank {
+    pub stored: u64
+    pub prepaid: u64
+    pub original: u64
+}
+
+@derive(Copy, Eq)
+pub struct Progress {
+    pub tank: Tank
+    pub consumed: u64
+    pub charged: u64
+}
+
+pub fn empty_tank() -> Tank {
+    Tank { stored: 0u64, prepaid: 0u64, original: 0u64 }
+}
+
+/// The reference uses whole 50-tick furnace quanta. For shorter custom fuels
+/// issue at most 12.5 FE per furnace tick, rounded down to a whole FE.
+pub fn fuel_value(ticks: i32) -> u64 {
+    if ticks <= 0i32 { return 0u64 }
+    if ticks < 50i32 { return ticks.to_u64() * 25u64 / 2u64 }
+    ticks.to_u64() / 50u64 * PRODUCTION
+}
+
+priv fn ceil_ticks(amount: u64, rate: u64) -> u64 {
+    if amount == 0u64 { 0u64 } else { 1u64 + (amount - 1u64) / rate }
+}
+
+// Check the quotient before multiplying, even for an arbitrarily long
+// interval. Both call sites use strictly positive, fixed production rates.
+priv fn delivered(ticks: u64, rate: u64, limit: u64) -> u64 {
+    if ticks > limit / rate { limit } else { ticks * rate }
+}
+
+/// Exact closed form for generation followed by item transfer. Production is
+/// bounded by the first tick's free space, then by 625 FE/t. Space opened by
+/// the receiver in the last tick is available only in the following tick.
+/// Preconditions: a valid tank, a native stack (0..99), a price derived from
+/// positive i32 burn ticks and demand no larger than the signed FE range.
+@budget(max_heap_allocs: 0)
+pub fn advance(tank: Tank, price: u64, count: u64, demand: u64, elapsed: u64) -> Progress {
+    let result = Progress { tank, consumed: 0u64, charged: 0u64 }
+    if elapsed == 0u64 { return result }
+    let supply = tank.prepaid + price * count
+    let space = CAPACITY - tank.stored
+    let first = std.num.min(space, PRODUCTION)
+    let from_time = first + delivered(elapsed - 1u64, PRODUCTION, supply)
+    let from_space = space + delivered(elapsed - 1u64, DELIVERY, demand)
+    let made = std.num.min(supply, std.num.min(from_time, from_space))
+    let available = tank.stored + made
+    result.charged = delivered(elapsed, DELIVERY, std.num.min(demand, available))
+    result.tank.stored = available - result.charged
+    if made == 0u64 { return result }
+    if made < tank.prepaid {
+        result.tank.prepaid -= made
+        return result
+    }
+    let used = made - tank.prepaid
+    let pulled = 0u64
+    if price > 0u64 {
+        pulled = ceil_ticks(used, price)
+        // At a burn boundary the next piece lights immediately. Leave it
+        // removable if the buffer just filled.
+        if used % price == 0u64 && pulled < count && result.tank.stored < CAPACITY {
+            pulled += 1u64
+        }
+    }
+    result.consumed = pulled
+    result.tank.prepaid = price * pulled - used
+    result.tank.original = if result.tank.prepaid > 0u64 { price } else { 0u64 }
+    result
+}
+
+/// Last useful tick without further input. DELIVERY >= PRODUCTION, so after
+/// the first partial tick a receiver can open enough space for every tick.
+@budget(max_heap_allocs: 0)
+pub fn work_ticks(tank: Tank, price: u64, count: u64, demand: u64) -> u64 {
+    let space = CAPACITY - tank.stored
+    let burn = std.num.min(tank.prepaid + price * count, space + demand)
+    let transfer = std.num.min(demand, tank.stored + burn)
+    let generate_ticks = if burn == 0u64 {
+        0u64
+    } else {
+        let first = std.num.min(burn, std.num.min(space, PRODUCTION))
+        1u64 + ceil_ticks(burn - first, PRODUCTION)
+    }
+    std.num.max(generate_ticks, ceil_ticks(transfer, DELIVERY))
+}

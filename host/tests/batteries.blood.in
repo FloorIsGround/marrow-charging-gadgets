@@ -1,0 +1,87 @@
+namespace battery_probe
+
+// This disposable probe uses the real Mining Gadgets items from four hoppers.
+// It supplies the agreed battery component directly, bypassing upgrade crafting.
+priv const KEY: str = "mininggadgets:energy_capacity"
+priv const CHECK: str = "battery_probe:sentinel"
+
+priv fn capacity(i: i32) -> i64 {
+    match i {
+        0i32 => 1000000i64,
+        1i32 => 2000000i64,
+        2i32 => 5000000i64,
+        _ => 10000000i64,
+    }
+}
+
+priv fn insert_tool(x: i32, item: u64, base: u32, cap: i64, fe: i64, sim: bool) -> i64 needs { marrow.WorldWrite } {
+    let patch = component.ComponentPatch.new()
+    if cap != 1000000i64 {
+        let override = component.encode_energy_i64(cap)
+        patch.set_key(KEY, override.view_of())
+    }
+    let value = component.encode_energy_i64(fe)
+    patch.set_key(component.KEY_ENERGY, value.view_of())
+    patch.set_key(CHECK, [21u8, 36u8, 0u8])
+    let raw = component.encode_patch(patch)
+    let meta = marrow.WorldWrite.component_merge(base, raw.view_of())
+    if meta == 0u32 || meta == marrow.META_ID_INVALID { return -1i64 }
+    marrow.WorldWrite.port_insert(0i32, x, 200i32, 2i32, prim.FACE_EAST, marrow.PORT_DOMAIN_ITEM, item, meta, 1i64, sim)
+}
+
+priv fn check(x: i32, finish: bool) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let items = marrow.PORT_DOMAIN_ITEM
+    let power = marrow.PORT_DOMAIN_ENERGY
+    let item = match x {
+        1i32 => prim.id_hash_full("mininggadgets:mininggadget_simple"),
+        2i32 => prim.id_hash_full("mininggadgets:mininggadget_fancy"),
+        _ => prim.id_hash_full("mininggadgets:mininggadget"),
+    }
+    let slots = [marrow.port_slot_view_empty(); 2]
+    if marrow.WorldRead.port_slots_query(0i32, x, 200i32, 2i32, prim.FACE_SOUTH, items, 0u32, mut slots) != 2u32 { return 1u32 }
+    let tool = slots[1u64]
+    let cap = capacity(x)
+    if tool.amount != 1i64 || tool.resource_hash != item { return 2u32 }
+    if !finish {
+        if marrow.WorldWrite.port_extract(0i32, x, 200i32, 2i32, prim.FACE_WEST, items, item, tool.meta_id, 1i64, false) != 1i64 { return 3u32 }
+        if insert_tool(x, item, tool.meta_id, 3000000i64, 0i64, true) != 0i64 { return 4u32 }
+        if insert_tool(x, item, tool.meta_id, cap, -1i64, true) != 0i64 { return 5u32 }
+        if insert_tool(x, item, tool.meta_id, cap, cap + 1i64, true) != 0i64 { return 6u32 }
+        if insert_tool(x, item, tool.meta_id, cap, cap - 33i64, false) != 1i64 { return 7u32 }
+        if marrow.WorldWrite.port_insert(0i32, x, 200i32, 2i32, prim.FACE_NORTH, power, marrow.PORT_ENERGY_RESOURCE_HASH, 0u32, 2500i64, false) != 2500i64 { return 8u32 }
+        return 0u32
+    }
+    let bytes = [0u8; 8192]
+    let n = marrow.WorldRead.component_export(tool.meta_id, mut bytes)
+    if n <= 0i64 || n.to_u64() > bytes.len() { return 9u32 }
+    let .Some(p) = component.decode_patch(bytes[0u64..n.to_u64()]) else { return 10u32 }
+    let .Some(fe) = p.get_payload(component.KEY_ENERGY) else { return 11u32 }
+    if component.decode_energy_i64(fe) != .Some(cap) || !p.has_key(component.KEY_BAR) { return 12u32 }
+    if x > 0i32 {
+        let .Some(battery) = p.get_payload(KEY) else { return 13u32 }
+        if component.decode_energy_i64(battery) != .Some(cap) { return 14u32 }
+    } else if p.has_key(KEY) { return 15u32 }
+    let .Some(sentinel) = p.get_payload(CHECK) else { return 16u32 }
+    if !std.bytes.eq(sentinel, [21u8, 36u8, 0u8]) { return 17u32 }
+    if marrow.WorldRead.port_slots_query(0i32, x, 200i32, 2i32, prim.FACE_SOUTH, power, 0u32, mut slots) != 1u32 { return 18u32 }
+    if slots[0u64].amount != 2467i64 { return 19u32 }
+    0u32
+}
+
+pub fn on_server_tick() needs { marrow.WorldRead, marrow.WorldWrite, marrow.Core } {
+    if !marrow.WorldRead.is_loaded(0i32, 0i32, 0i32) { return }
+    let block = marrow.WorldRead.get_block(0i32, 0i32, 204i32, 2i32)
+    let .Some(meta) = marrow.WorldRead.block_meta(block) else { return }
+    let finish = meta.block_hash == prim.id_hash_full("minecraft:diamond_block")
+    if !finish && meta.block_hash != prim.id_hash_full("minecraft:gold_block") { return }
+    marrow.WorldWrite.set_block(0i32, 0i32, 204i32, 2i32, 0u32)
+    for x in 0i32..4i32 {
+        let fail = check(x, finish)
+        if fail != 0u32 {
+            marrow.Core.log(.Error, "Battery probe rejected x=${x} finish=${finish} code=${fail}")
+            return
+        }
+        if finish { marrow.Core.log(.Info, "CG_BATTERY_FE=${capacity(x)} remainder=2467") }
+    }
+    marrow.Core.log(.Info, if finish { "CG_BATTERIES_VERIFIED" } else { "CG_BATTERIES_ARMED" })
+}

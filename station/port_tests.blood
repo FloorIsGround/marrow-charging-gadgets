@@ -1,0 +1,208 @@
+namespace charginggadgets
+
+priv fn port_request(domain: u64, key: u64, quantity: i64) -> marrow.PortIoRequest {
+    let p = test_location()
+    let q = marrow.port_io_request_empty()
+    q.op = marrow.PORT_IO_OP_INSERT
+    q.domain = domain
+    q.resource_hash = key
+    q.amount = quantity
+    q.slot_start = marrow.PORT_IO_SLOT_ANY
+    q.dim = p.dim
+    q.x = p.x
+    q.y = p.y
+    q.z = p.z
+    q
+}
+
+priv fn drive_port(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut db: Store, q: marrow.PortIoRequest) -> i64 {
+    marrow.sim_set_port_io_request(s, .Some(q))
+    provide { marrow.SimHost(s) } { serve_port(mut db, q) }
+    if marrow.sim_take_port_io_reply(s) is .Some(r) { return r.amount_or_total }
+    -1i64
+}
+
+test "ports share one tank, simulate without mutation and conserve charge on extraction" {
+    let s = marrow.sim_new()
+    let p = test_location()
+    let db = new_store()
+    test_fuel(s, "minecraft:coal", 1600i32, 0u64)
+    provide { marrow.SimHost(s) } { let _ = db.get_or_create(p) }
+    let e = port_request(marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ENERGY_RESOURCE_HASH, 999967i64)
+    e.simulate = true
+    assert drive_port(s, mut db, e) == 999967i64
+    assert db.machines[0u64].tank.stored == 0u64
+    e.simulate = false
+    assert drive_port(s, mut db, e) == 999967i64
+    e.op = marrow.PORT_IO_OP_EXTRACT
+    assert drive_port(s, mut db, e) == 0i64
+    let f = port_request(marrow.PORT_DOMAIN_ITEM, prim.id_hash_full("minecraft:coal"), 100i64)
+    f.slot_start = 1u32
+    assert drive_port(s, mut db, f) == 0i64
+    f.slot_start = 0u32
+    for face in 0u8..6u8 {
+        f.query_face = face
+        f.simulate = true
+        assert drive_port(s, mut db, f) == 64i64
+    }
+    assert db.machines[0u64].fuel.count == 0u64
+    f.simulate = false
+    assert drive_port(s, mut db, f) == 64i64
+    assert db.deadlines.len() == 1u64
+    provide { marrow.SimHost(s) } { db.tick(true) }
+    assert db.machines[0u64].tank.stored == CAPACITY
+    assert db.machines[0u64].tank.prepaid == 19967u64 && db.deadlines.is_empty()
+    let g = port_request(marrow.PORT_DOMAIN_ITEM, prim.id_hash_full("buildinggadgets2:gadget_building"), 64i64)
+    assert drive_port(s, mut db, g) == 1i64
+    assert drive_port(s, mut db, g) == 0i64
+    provide { marrow.SimHost(s) } {
+        for _ in 0u32..4u32 { db.tick(true) }
+    }
+    let read = marrow.port_io_request_empty()
+    read.op = marrow.PORT_IO_OP_QUERY
+    read.domain = marrow.PORT_DOMAIN_ITEM
+    read.dim = p.dim
+    read.x = p.x
+    read.y = p.y
+    read.z = p.z
+    read.slot_start = 0u32
+    read.amount = 2i64
+    marrow.sim_set_port_io_request(s, .Some(read))
+    provide { marrow.SimHost(s) } { serve_port(mut db, read) }
+    if marrow.sim_take_port_io_reply(s) is .Some(r) {
+        assert r.amount_or_total == 2i64 && r.slots.len() == 2u64
+        assert r.slots[0u64].amount == 63i64
+        assert r.slots[1u64].meta_id != 0u32 && r.slots[1u64].amount == 1i64
+        g.meta_id = r.slots[1u64].meta_id
+    } else { assert false }
+    assert db.machines[0u64].energy == 10000u64 && db.machines[0u64].tank.stored == 991875u64
+    g.op = marrow.PORT_IO_OP_EXTRACT
+    assert drive_port(s, mut db, g) == 1i64
+    assert drive_port(s, mut db, g) == 0i64
+    provide { marrow.SimHost(s) } {
+        if capture(stack(g.resource_hash, g.meta_id, 1u64)) is .Some(device) {
+            assert stored_energy(device) == .Some(10000u64)
+        } else { assert false }
+        db.chunk_event(p.chunk(), false)
+    }
+    f.op = marrow.PORT_IO_OP_EXTRACT
+    assert drive_port(s, mut db, f) == 0i64
+    assert db.deadlines.is_empty()
+    marrow.sim_close(move s)
+}
+
+test "early chunk notification restores both ports before the first useful tick" {
+    let s = marrow.sim_new()
+    let p = test_location()
+    let c = p.chunk()
+    let key = marrow.port_endpoint_key(p.dim, p.x, p.y, p.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+    let items = marrow.port_endpoint_key(p.dim, p.x, p.y, p.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    provide { marrow.SimHost(s) } {
+        let old = new_store()
+        let i = old.add(test_queued(2u64))
+        old.now = 32u64
+        assert old.settle(i) && old.machines[i].tank.stored == 20000u64
+        assert checkpoint(mut old)
+        // At startup a forced column may have already sent its only ChunkLoad.
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, false)
+        let empty = new_store()
+        empty.chunk_event(c, true)
+        on_world_load()
+        assert marrow.sim_port_get(s, key).is_none()
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, true)
+        let t = marrow.server_tick_state_default()
+        t.frozen = true
+        t.runs_normally = false
+        marrow.sim_set_server_tick_state(s, .Some(t))
+        on_server_tick()
+        assert marrow.sim_port_get(s, key).is_some() && marrow.sim_port_get(s, items).is_some()
+        let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { assert false; return }
+        assert lease.value.machines[i].loaded && lease.value.pending_loads.len() == 0u64
+        assert lease.value.machines[i].tank.stored == 20000u64 && lease.value.machines[i].tank.prepaid == 20000u64
+        marrow.state_release(move lease)
+        t.runs_normally = true
+        t.stepping = true
+        marrow.sim_set_server_tick_state(s, .Some(t))
+        on_server_tick()
+        let .Some(step) = marrow.state_claim_server<Store>(new_store) else { assert false; return }
+        assert step.value.machines[i].tank.stored == 20625u64 && step.value.machines[i].tank.prepaid == 19375u64
+        step.value.chunk_event(c, false)
+        assert marrow.sim_port_get(s, key).is_none() && marrow.sim_port_get(s, items).is_none()
+        marrow.state_release(move step)
+        on_shutdown()
+    }
+    marrow.sim_close(move s)
+}
+
+test "late mirrors retry by chunk, stop after the bound, and never credit unloaded time" {
+    let s = marrow.sim_new()
+    let p = test_location()
+    let c = p.chunk()
+    let db = new_store()
+    for index in 0i32..4i32 {
+        let m = test_queued(1u64)
+        m.loaded = false
+        m.pos.y += index
+        let _ = db.add(move m)
+    }
+    provide { marrow.SimHost(s) } {
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, false)
+        db.defer_restored_chunks()
+        assert db.pending_loads.len() == 1u64
+        for _ in 0u8..LOAD_ATTEMPTS {
+            db.reconcile()
+            db.tick(true)
+        }
+        assert db.pending_loads.len() == 0u64 && db.deadlines.is_empty()
+        db.chunk_event(c, true)
+        assert db.pending_loads.len() == 1u64
+        db.chunk_event(c, false)
+        assert db.pending_loads.len() == 0u64
+        db.chunk_event(c, true)
+        db.reconcile()
+        db.tick(true)
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, true)
+        db.reconcile()
+        assert db.pending_loads.len() == 0u64 && db.deadlines.len() == 4u64
+        db.tick(false)
+        for i in 0u64..4u64 { assert db.machines[i].loaded && db.machines[i].tank.stored == 0u64 }
+        db.tick(true)
+        for i in 0u64..4u64 { assert db.machines[i].tank.stored == 625u64 }
+        db.chunk_event(c, false)
+        assert db.deadlines.is_empty()
+    }
+    marrow.sim_close(move s)
+}
+
+test "loss of FULL mirror status alone pauses a burn and reload starts on the next running step" {
+    let s = marrow.sim_new()
+    let db = new_store()
+    let i = db.add(test_queued(3u64))
+    let p = test_location()
+    let c = p.chunk()
+    let port = marrow.port_endpoint_key(p.dim, p.x, p.y, p.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+    provide { marrow.SimHost(s) } {
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, true)
+        db.machines[i].loaded = false
+        db.observe_chunks()
+        assert db.machines[i].loaded && marrow.sim_port_get(s, port).is_some()
+        db.tick(true)
+        db.tick(true)
+        // No ChunkUnload hook. The mirror loses the column while frozen.
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, false)
+        db.observe_chunks()
+        assert !db.machines[i].loaded && db.deadlines.is_empty() && marrow.sim_port_get(s, port).is_none()
+        for _ in 0u64..120u64 { db.tick(true) }
+        assert db.machines[i].tank.stored == 1250u64 && db.machines[i].tank.prepaid == 18750u64
+        marrow.sim_set_chunks_loaded(s, c.dim, c.cx - 40i32, c.cz, c.cx - 1i32, c.cz, true)
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, true)
+        db.observe_chunks()
+        assert db.machines[i].loaded && marrow.sim_port_get(s, port).is_some()
+        db.observe_chunks()
+        db.tick(false)
+        assert db.machines[i].tank.stored == 1250u64
+        db.tick(true)
+        assert db.machines[i].tank.stored == 1875u64
+    }
+    marrow.sim_close(move s)
+}

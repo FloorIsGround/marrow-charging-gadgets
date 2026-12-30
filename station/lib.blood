@@ -1,0 +1,31 @@
+namespace charginggadgets
+
+pub const STATION: str = "charginggadgets:charging_station"
+
+/// A plain orientable cube. Fuel and charge progress live in the server store.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    pack.add_block_with_sound("charginggadgets", "charging_station", content.BlockDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        hardness: 2.0f32, blast_res: 2.0f32, light_level: 0u8,
+        min_tool_tier: 0u8, tool_kind_mask: content.TOOL_PICKAXE,
+        render_layer: content.RENDER_SOLID,
+        flags: content.BLK_OPAQUE | content.BLK_TICKLESS,
+        state_bits: content.STATE_FACING | content.STATE_ACTIVE,
+        model_id: 0u32, loot_table_id: 0u32, map_color: 0xFF727477u32,
+    }, .Metal)
+    pack.add_creative_tab_with_icon("charginggadgets", "main", "itemGroup.charginggadgets", content.CreativeTabDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        title_off: 0u32, title_len: 0u32, icon_item_id: content.CREATIVE_TAB_ICON_NONE,
+        sort_order: 0u16, flags: 0u16,
+    }, "charginggadgets", "charging_station")
+    pack.add_item_in_tab("charginggadgets", "charging_station", content.ItemDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        max_stack: 64u16, durability: 0u32, rarity: content.RARITY_COMMON,
+        category: content.ITEM_BLOCK_ITEM, attack_dmg: 0.0f32, attack_speed: 0.0f32,
+        mining_speed: 0.0f32, harvest_tier: 0u8, enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE, armor_pts: 0.0f32, toughness: 0.0f32,
+        knockback_res: 0.0f32, energy_cap: 0u64, nutrition: 0u16, saturation: 0.0f32,
+        flags: 0u32, block_id: 0u32, model_id: 0u32, tab_id: content.CREATIVE_TAB_UNASSIGNED,
+    }, "charginggadgets", "main")
+}
+pub const SCREEN: u16 = 0x4347u16

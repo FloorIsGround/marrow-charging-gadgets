@@ -1,0 +1,132 @@
+namespace charginggadgets
+
+pub fn Store.menu(db: Store, pid: u32) -> Option<u64> {
+    for i in 0u64..db.menus.len() {
+        if db.menus[i].player == pid { return .Some(i) }
+    }
+    .None
+}
+
+pub fn matches_menu(v: Viewer, h: marrow.PlayerOpenMenu) -> bool {
+    h.screen_id == SCREEN && h.owner_mod_hash == prim.id_hash_full("charginggadgets")
+        && !h.is_vanilla_container && h.has_pos && h.session_gen != 0u32
+        && (v.generation == 0u32 || h.session_gen == v.generation)
+        && h.dim == v.pos.dim && h.x == v.pos.x && h.y == v.pos.y && h.z == v.pos.z
+}
+
+pub fn reachable(pid: u32, p: Location) -> bool needs { marrow.WorldRead } {
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    if v.health <= 0.0f32 || (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32
+        || v.game_mode == marrow.GAME_MODE_SPECTATOR || marrow.WorldRead.player_dim(pid) != p.dim {
+        return false
+    }
+    let a = marrow.WorldRead.player_pos(pid)
+    storage.is_within_reach(a.x, a.y, a.z, p.x, p.y, p.z)
+}
+
+pub fn Store.dismiss(mut db: Store, j: u64, close: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let v = db.menus[j]
+    db.menus.swap(j, db.menus.len() - 1u64)
+    db.menus.truncate(db.menus.len() - 1u64)
+    if db.positions.lookup(v.pos) is .Some(i) {
+        if db.machines[i].viewers > 0u64 { db.machines[i].viewers -= 1u64 }
+        let _ = db.settle(i)
+        db.plan(i, false)
+    }
+    if marrow.WorldRead.player_open_menu(v.player) is .Some(h) {
+        if !matches_menu(v, h) { return }
+        if close { let _ = marrow.WorldWrite.close_screen(v.player) }
+    }
+    return_cursor(v.player)
+}
+
+pub fn Store.close_at(mut db: Store, p: Location) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let j = db.menus.len()
+    while j > 0u64 {
+        j -= 1u64
+        if db.menus[j].pos == p { db.dismiss(j, true) }
+    }
+}
+
+pub fn Store.show(mut db: Store, j: u64, i: u64) needs { marrow.Net } {
+    let v = db.menus[j]
+    if v.generation == 0u32 || v.sent == db.machines[i].revision { return }
+    let msg = encode_display(v, db.machines[i])
+    if marrow.Net.send_player(v.player, marrow.channel_hash(UPDATES), msg.view_of()) {
+        db.menus[j].sent = db.machines[i].revision
+    }
+}
+
+pub fn Store.open(mut db: Store, pid: u32, p: Location)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if db.blocked || !reachable(pid, p) || state_at(p).is_none() { return }
+    if db.menu(pid) is .Some(old) { db.dismiss(old, true) }
+    let i = db.get_or_create(p)
+    let _ = db.settle(i)
+    refresh_light(mut db.machines[i])
+    db.plan(i, false)
+    if !marrow.WorldWrite.open_screen(pid, SCREEN, p.dim, p.x, p.y, p.z) { return }
+    let v = Viewer { player: pid, pos: p, generation: 0u32, sequence: 0u64, sent: 0u64, grace: 10u32 }
+    if marrow.WorldRead.player_open_menu(pid) is .Some(h) {
+        if matches_menu(v, h) { v.generation = h.session_gen }
+    }
+    db.machines[i].viewers += 1u64
+    db.plan(i, false)
+    let j = db.menus.len()
+    db.menus.push(v)
+    db.show(j, i)
+}
+
+pub fn Store.sync_menus(mut db: Store) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let j = db.menus.len()
+    while j > 0u64 {
+        j -= 1u64
+        let v = db.menus[j]
+        let .Some(i) = db.positions.lookup(v.pos) else { db.dismiss(j, true); continue }
+        if !db.machines[i].loaded || !reachable(v.player, v.pos) || state_at(v.pos).is_none() {
+            db.dismiss(j, true)
+            continue
+        }
+        if marrow.WorldRead.player_open_menu(v.player) is .Some(h) {
+            if matches_menu(v, h) {
+                db.menus[j].generation = h.session_gen
+                db.show(j, i)
+                continue
+            }
+        }
+        if v.generation == 0u32 && v.grace > 0u32 {
+            db.menus[j].grace -= 1u32
+        } else {
+            db.dismiss(j, false)
+        }
+    }
+}
+
+pub fn Store.input(mut db: Store, pid: u32, raw: [u8]) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Some(j) = db.menu(pid) else { return false }
+    let v = db.menus[j]
+    let .Some(g) = decode_click(raw, v.generation, v.sequence) else { return false }
+    let .Some(h) = marrow.WorldRead.player_open_menu(pid) else { return false }
+    if db.blocked || !matches_menu(v, h) || !reachable(pid, v.pos) || state_at(v.pos).is_none() { return false }
+    let .Some(i) = db.positions.lookup(v.pos) else { return false }
+    if !db.machines[i].loaded { return false }
+    let .Some(live) = marrow.WorldRead.player_vitals(pid) else { return false }
+    db.menus[j].sequence += 1u64
+    db.menus[j].sent = 0u64
+    let _ = db.settle(i)
+    let changed = click(mut db, i, pid, g, live.game_mode == marrow.GAME_MODE_CREATIVE)
+    db.plan(i, false)
+    db.show(j, i)
+    changed
+}
+
+pub fn on_net_c2s() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
+    let msg = [0u8; 53]
+    for _ in 0u32..64u32 {
+        let .Some((pid, n)) = marrow.Net.recv(marrow.channel_hash(CLICKS), mut msg) else { break }
+        if n <= 53u32 { let _ = lease.value.input(pid, msg[0u64..n.to_u64()]) }
+    }
+    marrow.state_release(move lease)
+}

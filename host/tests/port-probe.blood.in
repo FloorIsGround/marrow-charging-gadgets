@@ -1,0 +1,45 @@
+namespace chargingprobe
+
+// A separate caller for the real, synchronous PortBus. This fixture is
+// deliberately activated by a marker in the disposable test world only.
+priv fn check_ports() -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Core } {
+    let energy = marrow.PORT_DOMAIN_ENERGY
+    let fe = marrow.PORT_ENERGY_RESOURCE_HASH
+    let items = marrow.PORT_DOMAIN_ITEM
+    let coal = prim.id_hash_full("minecraft:coal")
+    let dirt = prim.id_hash_full("minecraft:dirt")
+    let slots = [marrow.port_slot_view_empty(); 2]
+    for face in 0u8..6u8 {
+        let n = marrow.WorldRead.port_slots_query(0i32, 0i32, 64i32, 4i32, face, energy, 0u32, mut slots)
+        if n != 1u32 || slots[0u64].resource_hash != fe || slots[0u64].capacity != 1000000i64 || slots[0u64].amount != 0i64 {
+            marrow.Core.log(.Info, "Port fixture face ${face}, count ${n}, capacity ${slots[0u64].capacity}")
+            return 1u32
+        }
+        if marrow.WorldRead.port_slots_query(0i32, 0i32, 64i32, 4i32, face, items, 0u32, mut slots) != 2u32 { return 2u32 }
+        if slots[0u64].amount != 0i64 || slots[1u64].amount != 0i64 { return 3u32 }
+        if marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 4i32, face, energy, fe, 0u32, 2000000i64, true) != 1000000i64 { return 4u32 }
+        if marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 4i32, face, items, coal, 0u32, 70i64, true) != 64i64 { return 5u32 }
+        if marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 4i32, face, items, dirt, 0u32, 3i64, true) != 0i64 { return 6u32 }
+    }
+    if marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 4i32, 0u8, energy, fe, 0u32, 1i64, false) != 1i64 { return 7u32 }
+    if marrow.WorldWrite.port_extract(0i32, 0i32, 64i32, 4i32, 1u8, energy, fe, 0u32, 1i64, false) != 0i64 { return 8u32 }
+    if marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 4i32, 2u8, items, coal, 0u32, 4i64, false) != 4i64 { return 9u32 }
+    if marrow.WorldWrite.port_extract(0i32, 0i32, 64i32, 4i32, 3u8, items, coal, 0u32, 1i64, true) != 1i64 { return 10u32 }
+    if marrow.WorldWrite.port_extract(0i32, 0i32, 64i32, 4i32, 4u8, items, coal, 0u32, 2i64, false) != 2i64 { return 11u32 }
+    if marrow.WorldRead.port_slots_query(0i32, 0i32, 64i32, 4i32, 5u8, items, 0u32, mut slots) != 2u32 { return 12u32 }
+    if slots[0u64].amount != 2i64 || slots[0u64].resource_hash != coal { return 13u32 }
+    0u32
+}
+
+pub fn on_server_tick() needs { marrow.WorldRead, marrow.WorldWrite, marrow.Core } {
+    let block = marrow.WorldRead.get_block(0i32, 1i32, 64i32, 4i32)
+    let .Some(meta) = marrow.WorldRead.block_meta(block) else { return }
+    if meta.block_hash != prim.id_hash_full("minecraft:gold_block") { return }
+    marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 4i32, 0u32)
+    let code = check_ports()
+    if code == 0u32 {
+        marrow.Core.log(.Info, "Station port fixture passed")
+    } else {
+        marrow.Core.log(.Error, "Station port fixture failed ${code}")
+    }
+}

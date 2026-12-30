@@ -1,0 +1,224 @@
+namespace charginggadgets
+
+// The menu order matches the drawing order. The last two slots are internal
+// and cannot be targeted by a client. They support swaps and the cursor.
+pub const OFFHAND: u64 = 38u64
+pub const CURSOR: u64 = 39u64
+pub const OUTSIDE: u8 = 255u8
+pub const SLOT_COUNT: u64 = 40u64
+priv const FUEL_TAG: u64 = 1u64
+priv const DEVICE_TAG: u64 = 2u64
+
+pub fn inventory_index(index: u64) -> u16 {
+    if index == CURSOR { return 41u16 }
+    if index == OFFHAND { return 40u16 }
+    if index >= 29u64 { return (index - 29u64).to_u16() }
+    (index + 7u64).to_u16()
+}
+
+pub fn as_handle(s: storage.SlotStack) -> marrow.StackHandle {
+    stack(s.item_hash, s.meta_id, std.num.max(0i32, s.count).to_u64())
+}
+
+priv fn as_slot(s: marrow.StackHandle) -> storage.SlotStack needs { marrow.WorldRead } {
+    if marrow.stack_handle_is_empty(s) { return storage.SlotStack.empty() }
+    storage.SlotStack.new(s.key.bits, s.amount.to_i32(), stack_limit(s).to_i32(), s.aux_val.to_u32())
+}
+
+pub struct Gesture {
+    pub slot: u8
+    pub action: storage.SlotAction
+    pub param: i32
+    pub drag: Vec<u8>
+}
+
+pub fn gesture(slot: u8, action: storage.SlotAction, param: i32) -> Gesture {
+    Gesture { slot, action, param, drag: [] }
+}
+
+pub fn projected(pid: u32, pos: Location, before: [storage.SlotStack]) -> storage.ContainerSession {
+    let s = storage.ContainerSession.new(pid.to_u64(), SCREEN.to_u32(), pos.dim, pos.x, pos.y, pos.z)
+    let _ = s.add_slot(.MachineFuel, 0u8, 65i16, 43i16, 0i32, FUEL_TAG)
+    let _ = s.add_slot(.MachineInput, 1u8, 119i16, 43i16, 1i32, DEVICE_TAG)
+    for _ in 0u64..27u64 { let _ = s.add_slot(.PlayerMain, 2u8, 0i16, 0i16, 0i32, 0u64) }
+    for _ in 0u64..9u64 { let _ = s.add_slot(.PlayerHotbar, 3u8, 0i16, 0i16, 0i32, 0u64) }
+    let _ = s.add_slot(.PlayerOffhand, 4u8, 0i16, 0i16, 0i32, 0u64)
+    for i in 0u64..OFFHAND + 1u64 { s.slots[i] = before[i] }
+    s.carried = before[CURSOR]
+    for group in [0u8, 1u8] {
+        s.add_rule(group, 3u8, 0u8, true)
+        s.add_rule(group, 2u8, 1u8, true)
+    }
+    for group in [2u8, 3u8] {
+        s.add_rule(group, 0u8, 0u8, false)
+        s.add_rule(group, 1u8, 1u8, false)
+    }
+    s
+}
+
+/// Only the prospective input needs classifying. Recheck the resulting
+/// machine stack (including components) before committing any changes.
+priv fn allow_source(mut s: storage.ContainerSession, mut cat: Catalog, g: Gesture)
+    needs { marrow.WorldRead, marrow.Data } {
+    if g.slot == OUTSIDE { return }
+    let source = if g.action == .QuickMove {
+        if g.slot < 2u8 { return }
+        s.slots[g.slot.to_u64()]
+    } else if g.action == .SwapHotbar {
+        if g.param == 40i32 { s.slots[OFFHAND] } else { s.slots[29u64 + g.param.to_u64()] }
+    } else {
+        s.carried
+    }
+    if source.is_empty() { return }
+    let h = as_handle(source)
+    let fuel = offer(mut cat, s.dim, 0u32, h)
+    let device = offer(mut cat, s.dim, 1u32, h)
+    if fuel is .Some(f) {
+        s.defs[0u64].max_stack_override = f.maximum.to_i32()
+        s.add_item_tag(source.item_hash, FUEL_TAG)
+    }
+    if device.is_some() { s.add_item_tag(source.item_hash, DEVICE_TAG) }
+    if fuel.is_none() && device.is_none() {
+        s.add_rule(2u8, 3u8, 2u8, false)
+        s.add_rule(3u8, 2u8, 2u8, false)
+    }
+}
+
+pub fn project_gesture(mut s: storage.ContainerSession, g: Gesture, creative: bool) -> bool {
+    if g.action != .QuickCraft {
+        let target = if g.slot == OUTSIDE { storage.CONTAINER_SLOT_OUTSIDE } else { g.slot.to_i32() }
+        return storage.apply_click(mut s, 0u32, target, g.action, g.param, creative, true).changed
+    }
+    let _ = storage.apply_click(mut s, s.screen_rev, storage.CONTAINER_SLOT_OUTSIDE, .QuickCraft, g.param, creative, true)
+    for index in g.drag {
+        let _ = storage.apply_click(mut s, s.screen_rev, index.to_i32(), .QuickCraft, g.param + 1i32, creative, true)
+    }
+    storage.apply_click(mut s, s.screen_rev, storage.CONTAINER_SLOT_OUTSIDE, .QuickCraft, g.param + 2i32, creative, true).changed
+}
+
+@derive(Copy)
+priv struct Change {
+    slot: u16
+    item: u64
+    meta: u32
+    amount: i64
+}
+
+priv fn transfer(pid: u32, c: Change, simulate: bool) -> i64 needs { marrow.WorldWrite } {
+    marrow.WorldWrite.player_inventory_transfer(pid, c.slot, c.item, c.meta, c.amount, 0u16, simulate).moved
+}
+
+priv fn rollback(pid: u32, journal: [Change]) needs { marrow.Core, marrow.WorldWrite } {
+    let n = journal.len()
+    while n != 0u64 {
+        n -= 1u64
+        let c = journal[n]
+        c.amount = -c.amount
+        if transfer(pid, c, false) != c.amount {
+            marrow.Core.log(.Error, "Charging Station could not revert an inventory transfer")
+        }
+    }
+}
+
+/// Check every debit against the live server before mutating anything. The
+/// synchronous host transfers run on the server thread, with an undo log
+/// for rejected or partial writes. Install the two machine slots last.
+priv fn commit_player(pid: u32, before: [storage.SlotStack], after: storage.ContainerSession) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let edits: Vec<Change> = []
+    for remove in [true, false] {
+        for i in 2u64..SLOT_COUNT {
+            let a = before[i]
+            let b = if i == CURSOR { after.carried } else { after.slots[i] }
+            let same = a.item_hash == b.item_hash && a.meta_id == b.meta_id
+            let item = if remove { a } else { b }
+            let delta = if same { b.count - a.count } else if remove { -a.count } else { b.count }
+            if delta == 0i32 || remove != (delta < 0i32) { continue }
+            let c = Change { slot: inventory_index(i), item: item.item_hash, meta: item.meta_id, amount: delta.to_i64() }
+            if (remove || a.is_empty() || same) && transfer(pid, c, true) != c.amount { return false }
+            edits.push(c)
+        }
+    }
+    for i in 0u64..edits.len() {
+        let n = transfer(pid, edits[i], false)
+        if n != edits[i].amount {
+            edits[i].amount = n
+            rollback(pid, edits.view_of()[0u64..i + 1u64])
+            return false
+        }
+    }
+    for drop in after.dropped_items {
+        if !throw_from_player(pid, as_handle(drop)) {
+            rollback(pid, edits.view_of())
+            return false
+        }
+    }
+    true
+}
+
+priv fn throw_from_player(pid: u32, item: marrow.StackHandle) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((pos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return false }
+    let radians = 0.017453292519943295f64
+    let y = yaw.to_f64() * radians
+    let p = pitch.to_f64() * radians
+    let v = 0.3f64 * std.f64.cos(p)
+    let vel = marrow.Vec3d { x: -v * std.f64.sin(y), y: 0.1f64 - 0.3f64 * std.f64.sin(p), z: v * std.f64.cos(y) }
+    pos.y += 1.3f64
+    marrow.WorldWrite.drop_item_ex(marrow.WorldRead.player_dim(pid), pos, vel, item, 40i32)
+}
+
+pub fn toss(dim: i32, pos: marrow.Vec3d, item: marrow.StackHandle) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.drop_item_ex(dim, pos, marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, item, -1i32)
+}
+
+pub fn return_cursor(pid: u32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let s = marrow.WorldRead.player_slot_get(pid, 41u16)
+    if marrow.stack_handle_is_empty(s) { return }
+    let m = s.aux_val.to_u32()
+    let n = -marrow.WorldWrite.player_inventory_transfer(pid, 41u16, s.key.bits, m, -s.amount, 0u16, false).moved
+    if n <= 0i64 { return }
+    if !marrow.WorldWrite.player_give(pid, s.key.bits, m, n.to_u32()) {
+        let back = marrow.WorldWrite.player_inventory_transfer(pid, 41u16, s.key.bits, m, n, 0u16, false).moved
+        if back != n { marrow.Core.log(.Error, "Charging Station could not return the cursor") }
+    }
+}
+
+pub fn click(mut db: Store, i: u64, pid: u32, g: Gesture, creative: bool) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let p = db.machines[i].pos
+    let before = [storage.SlotStack.empty(); 40]
+    for k in 0u64..2u64 {
+        let .Some(h) = db.machines[i].handle(k.to_u32()) else { return false }
+        before[k] = as_slot(h)
+    }
+    for k in 2u64..SLOT_COUNT {
+        before[k] = as_slot(marrow.WorldRead.player_slot_get(pid, inventory_index(k)))
+    }
+    let s = projected(pid, p, before)
+    allow_source(mut s, mut db.devices, g)
+    if !project_gesture(mut s, g, creative) || s.dropped_items.len() > 1u64 { return false }
+    let inputs: Vec<Offer> = []
+    let changed = false
+    for k in 0u64..2u64 {
+        let out = s.slots[k]
+        if out == before[k] { continue }
+        changed = true
+        if out.is_empty() { continue }
+        let .Some(o) = offer(mut db.devices, p.dim, k.to_u32(), as_handle(out)) else { return false }
+        if out.count.to_u64() > o.maximum { return false }
+        inputs.push(move o)
+    }
+    if !commit_player(pid, before, s) { return false }
+    if changed {
+        for k in 0u64..2u64 {
+            if s.slots[k] != before[k] { db.machines[i].remove(k.to_u32(), before[k].count.to_u64()) }
+        }
+        while !inputs.is_empty() {
+            let o = try { inputs.pop()? } catch { std.NotFound { .. } => break }
+            let n = o.cargo.count
+            db.machines[i].accept(move o, n)
+        }
+        db.edited(i)
+    }
+    true
+}

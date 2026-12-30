@@ -1,0 +1,9 @@
+{
+  "parent": "minecraft:block/orientable_with_bottom",
+  "textures": {
+    "bottom": "charginggadgets:block/charging_station_bottom",
+    "side": "charginggadgets:block/charging_station_side",
+    "top": "charginggadgets:block/charging_station_top",
+    "front": "charginggadgets:block/charging_station_frontoff"
+  }
+}

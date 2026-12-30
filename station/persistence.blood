@@ -1,0 +1,184 @@
+namespace charginggadgets
+
+// MSAV1 guards the complete snapshot. Large worlds use alternating page sets
+// so that the manifest never points into a half-written replacement.
+pub const WORLD_KEY: u64 = 0x4347_5354_4154_494Fu64
+priv const SCHEMA: u64 = 0x4347_5354_4F52_4531u64
+priv const PAGE: u64 = 524288u64
+priv const PAGED: u32 = 0x3147_5043u32
+
+pub fn write_cargo(mut b: std.bytes.Bytes, c: Cargo) {
+    b.push_u64_le(c.item)
+    b.push_u32_le(c.count.to_u32())
+    b.push_u32_le(c.patch.len().to_u32())
+    b.push_bytes(c.patch.view_of())
+}
+
+pub fn read_cargo(raw: [u8], mut at: u64) -> Option<Cargo> {
+    if at > raw.len() || raw.len() - at < 16u64 { return .None }
+    let item = wire.get_u64_le(raw, at)
+    let count = wire.get_u32_le(raw, at + 8u64).to_u64()
+    let size = wire.get_u32_le(raw, at + 12u64).to_u64()
+    at += 16u64
+    if size > marrow.COMPONENT_MAX_PATCH_BYTES || size > raw.len() - at || count > 99u64 { return .None }
+    if (count == 0u64) != (item == 0u64) || (count == 0u64 && size != 0u64) { return .None }
+    let c = plain(item, count)
+    if size != 0u64 {
+        let patch = raw[at..at + size]
+        if !component.is_valid_canonical_patch(patch) { return .None }
+        let bytes = std.bytes.Bytes.with_capacity(size)
+        bytes.push_bytes(patch)
+        c.patch = std.bytes.Bytes.into_vec(move bytes)
+    }
+    at += size
+    .Some(move c)
+}
+
+pub fn snapshot(db: Store) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(db.machines.len())
+    for i in 0u64..db.machines.len() {
+        let p = db.machines[i].pos
+        b.push_u32_le(p.dim.to_u32())
+        b.push_u32_le(p.x.to_u32())
+        b.push_u32_le(p.y.to_u32())
+        b.push_u32_le(p.z.to_u32())
+        b.push_u64_le(db.machines[i].tank.stored)
+        b.push_u64_le(db.machines[i].tank.prepaid)
+        b.push_u64_le(db.machines[i].tank.original)
+        b.push_u64_le(db.machines[i].price)
+        b.push_u64_le(db.machines[i].fuel_limit)
+        b.push_u64_le(db.machines[i].limit)
+        write_cargo(mut b, db.machines[i].fuel)
+        write_cargo(mut b, db.machines[i].device)
+        write_cargo(mut b, db.machines[i].remainder)
+    }
+    if b.len() > 0xFFFF_FFFFu64 { return [] }
+    save.encode_blob(SCHEMA, 1u32, b.view_of(), false)
+}
+
+pub fn restore(data: [u8]) -> Option<Store> {
+    if data.len() < save.BLOB_HEADER_BYTES || wire.get_u32_le(data, 12u64) != 0u32 { return .None }
+    let frame = try { save.decode_blob(data, 0xFFFF_FFFFu32)? } catch {
+        save.SaveError.Truncated | save.SaveError.BadMagic | save.SaveError.BadChecksum
+            | save.SaveError.TooLarge | save.SaveError.CorruptStream | save.SaveError.UnsupportedVersion
+            | save.SaveError.BadHeader | save.SaveError.DuplicateKey => return .None,
+    }
+    if frame.schema_hash != SCHEMA || frame.schema_version != 1u32 { return .None }
+    let raw = frame.payload.view_of()
+    if raw.len() < 8u64 { return .None }
+    let count = wire.get_u64_le(raw, 0u64)
+    let at = 8u64
+    if count > (raw.len() - at) / 112u64 { return .None }
+    let db = new_store()
+    for _ in 0u64..count {
+        if raw.len() - at < 64u64 { return .None }
+        let p = Location {
+            dim: wire.get_i32_le(raw, at), x: wire.get_i32_le(raw, at + 4u64),
+            y: wire.get_i32_le(raw, at + 8u64), z: wire.get_i32_le(raw, at + 12u64),
+        }
+        if db.positions.contains(p) { return .None }
+        let m = machine(p, 0u64)
+        m.tank = Tank {
+            stored: wire.get_u64_le(raw, at + 16u64),
+            prepaid: wire.get_u64_le(raw, at + 24u64),
+            original: wire.get_u64_le(raw, at + 32u64),
+        }
+        m.price = wire.get_u64_le(raw, at + 40u64)
+        m.fuel_limit = wire.get_u64_le(raw, at + 48u64)
+        m.limit = wire.get_u64_le(raw, at + 56u64)
+        at += 64u64
+        let .Some(fuel) = read_cargo(raw, mut at) else { return .None }
+        let .Some(device) = read_cargo(raw, mut at) else { return .None }
+        let .Some(rem) = read_cargo(raw, mut at) else { return .None }
+        if m.tank.stored > CAPACITY || m.tank.prepaid > m.tank.original
+            || (m.tank.prepaid == 0u64) != (m.tank.original == 0u64)
+            || m.tank.original > fuel_value(2147483647i32) || m.price > fuel_value(2147483647i32)
+            || m.fuel_limit == 0u64 || m.fuel_limit > 99u64 || fuel.count > m.fuel_limit
+            || (fuel.count == 0u64 && m.price != 0u64)
+            || rem.count > 1u64 || (rem.count != 0u64 && (fuel.count != 1u64 || m.price == 0u64 || m.fuel_limit != 1u64))
+            || device.count > 1u64 || (device.count == 0u64) != (m.limit == 0u64)
+            || m.limit > 0x7FFF_FFFF_FFFF_FFFFu64 { return .None }
+        let .Some(fe) = stored_energy(device) else { return .None }
+        if fe > m.limit || (mining_gadget(device.item) && mining_capacity(device) != m.limit) { return .None }
+        m.energy = fe
+        m.fuel = move fuel
+        m.device = move device
+        m.remainder = move rem
+        let _ = db.add(move m)
+    }
+    if at != raw.len() { return .None }
+    .Some(move db)
+}
+
+priv fn page_key(bank: u8, index: u64) -> u64 {
+    0x4347_5000_0000_0000u64 | (bank.to_u64() << 32u64) | index
+}
+
+priv fn persist(mut db: Store, data: [u8]) -> bool needs { marrow.Save } {
+    if data.is_empty() { return false }
+    if data.len() <= PAGE { return marrow.Save.save_blob(WORLD_KEY, data) }
+    let bank = 1u8 - db.bank
+    let offset = 0u64
+    while offset < data.len() {
+        let end = std.num.min(data.len(), offset + PAGE)
+        if !marrow.Save.save_blob(page_key(bank, offset / PAGE), data[offset..end]) { return false }
+        offset = end
+    }
+    let root = [0u8; 16]
+    wire.put_u32_le(mut root, 0u64, PAGED)
+    root[4u64] = bank
+    wire.put_u64_le(mut root, 8u64, data.len())
+    if !marrow.Save.save_blob(WORLD_KEY, root) { return false }
+    db.bank = bank
+    true
+}
+
+pub fn checkpoint(mut db: Store) -> bool needs { marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    if db.blocked { return false }
+    db.checkpoint = NEVER
+    for i in 0u64..db.machines.len() {
+        if db.machines[i].loaded && db.deadlines.pending(i) {
+            let _ = db.settle(i)
+            refresh_light(mut db.machines[i])
+            db.plan(i, false)
+        }
+    }
+    if !db.dirty { return true }
+    let data = snapshot(db)
+    if !persist(mut db, data.view_of()) {
+        db.changed()
+        return false
+    }
+    db.dirty = false
+    true
+}
+
+/// Only a confirmed missing key starts an empty world. Unknown versions,
+/// broken pages or a failed read must never overwrite the good save.
+pub fn load_store() -> Option<Store> needs { marrow.Save } {
+    let header = [0u8; 16]
+    let n = marrow.Save.load_blob(WORLD_KEY, mut header)
+    if n == -1i64 { return .Some(new_store()) }
+    if n <= 0i64 || n.to_u64() > PAGE { return .None }
+    if n != 16i64 {
+        let raw = Vec.filled<u8>(n.to_u64(), 0u8)
+        if marrow.Save.load_blob(WORLD_KEY, mut raw.view_of_mut()) != n { return .None }
+        return restore(raw.view_of())
+    }
+    let bank = header[4u64]
+    let len = wire.get_u64_le(header, 8u64)
+    if wire.get_u32_le(header, 0u64) != PAGED || bank > 1u8 || len <= PAGE
+        || len > 0xFFFF_FFFFu64 + save.BLOB_HEADER_BYTES { return .None }
+    let data = std.bytes.Bytes.new()
+    let buf = Vec.filled<u8>(PAGE, 0u8)
+    while data.len() < len {
+        let at = data.len()
+        let size = std.num.min(PAGE, len - at)
+        if marrow.Save.load_blob(page_key(bank, at / PAGE), mut buf.view_of_mut()) != size.to_i64() { return .None }
+        data.push_bytes(buf.view_of()[0u64..size])
+    }
+    let .Some(db) = restore(data.view_of()) else { return .None }
+    db.bank = bank
+    .Some(move db)
+}

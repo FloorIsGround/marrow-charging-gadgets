@@ -1,0 +1,176 @@
+namespace charginggadgets
+
+@derive(Copy, Eq, Hash)
+pub struct Location {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Chunk {
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+}
+
+pub fn Location.chunk(p: Location) -> Chunk {
+    Chunk { dim: p.dim, cx: p.x >> 4i32, cz: p.z >> 4i32 }
+}
+
+pub fn Location.center(p: Location) -> marrow.Vec3d {
+    marrow.Vec3d { x: p.x.to_f64() + 0.5f64, y: p.y.to_f64() + 0.5f64, z: p.z.to_f64() + 0.5f64 }
+}
+
+pub struct Machine {
+    pub pos: Location
+    pub tank: Tank
+    pub fuel: Cargo
+    pub device: Cargo
+    pub remainder: Cargo
+    pub price: u64
+    pub fuel_limit: u64
+    pub energy: u64
+    pub limit: u64
+    pub loaded: bool
+    pub last: u64
+    pub viewers: u64
+    pub revision: u64
+    pub visible: Option<bool>
+}
+
+pub fn machine(p: Location, now: u64) -> Machine {
+    Machine {
+        pos: p, tank: empty_tank(), fuel: vacant(), device: vacant(), remainder: vacant(),
+        price: 0u64, fuel_limit: 64u64, energy: 0u64, limit: 0u64,
+        loaded: false, last: now, viewers: 0u64, revision: 1u64, visible: .None,
+    }
+}
+
+pub fn Machine.remaining(m: Machine) -> u64 {
+    work_ticks(m.tank, m.price, m.fuel.count, m.limit - m.energy)
+}
+
+pub fn Machine.touch(mut m: Machine) {
+    m.revision = if m.revision == NEVER { 1u64 } else { m.revision + 1u64 }
+}
+
+/// Remove only from physical inventory. Prepaid energy belongs to the tank
+/// even if the player subsequently replaces the queued fuel with another kind.
+pub fn Machine.remove(mut m: Machine, slot: u32, n: u64) {
+    if slot == 0u32 {
+        m.fuel.count -= n
+        if m.fuel.count == 0u64 {
+            m.fuel = vacant()
+            m.remainder = vacant()
+            m.price = 0u64
+            m.fuel_limit = 64u64
+        }
+    } else {
+        m.device = vacant()
+        m.energy = 0u64
+        m.limit = 0u64
+    }
+    m.touch()
+}
+
+/// Materialize the elapsed interval *before* changing either inventory.
+/// A failed re-encode never debits the tank or consumes an item.
+pub fn Machine.settle(mut m: Machine, now: u64) -> bool {
+    if !m.loaded || now <= m.last { return false }
+    let elapsed = now - m.last
+    m.last = now
+    let p = advance(m.tank, m.price, m.fuel.count, m.limit - m.energy, elapsed)
+    if p.charged == 0u64 && p.tank == m.tank && p.consumed == 0u64 { return false }
+    if p.charged > 0u64 {
+        if !charge_patch(mut m.device, m.energy + p.charged, m.limit) { return false }
+        m.energy += p.charged
+    }
+    if p.consumed > 0u64 {
+        if m.remainder.count > 0u64 {
+            m.fuel = std.mem.replace<Cargo>(mut m.remainder, vacant())
+            m.fuel_limit = 1u64
+            m.price = 0u64
+        } else {
+            m.remove(0u32, p.consumed)
+        }
+    }
+    m.tank = p.tank
+    m.touch()
+    true
+}
+
+/// Information checked before debiting an external inventory.
+pub struct Offer {
+    pub slot: u32
+    pub cargo: Cargo
+    pub maximum: u64
+    pub price: u64
+    pub remainder: Cargo
+    pub energy: u64
+    pub limit: u64
+}
+
+pub fn offer(mut cat: Catalog, dim: i32, slot: u32, s: marrow.StackHandle) -> Option<Offer>
+    needs { marrow.WorldRead, marrow.Data } {
+    let .Some(cargo) = capture(s) else { return .None }
+    if slot == 0u32 || slot == marrow.PORT_IO_SLOT_ANY {
+        if marrow.WorldRead.item_fuel_info(dim, cargo.item, s.aux_val.to_u32()) is .Some(info) {
+            let price = fuel_value(info.burn_ticks)
+            if price > 0u64 {
+                let residue = vacant()
+                let max = stack_limit(s)
+                if info.remainder_hash != 0u64 {
+                    let r = stack(info.remainder_hash, info.remainder_meta_id, 1u64)
+                    let .Some(rem) = capture(r) else { return .None }
+                    residue = move rem
+                    // Keep the slot available for exactly one native remainder.
+                    max = 1u64
+                }
+                return .Some(Offer {
+                    slot: 0u32, cargo: move cargo, maximum: max, price, remainder: move residue,
+                    energy: 0u64, limit: 0u64,
+                })
+            }
+        }
+    }
+    if slot != 1u32 && slot != marrow.PORT_IO_SLOT_ANY { return .None }
+    let cap = capacity(mut cat, cargo)
+    if cap == 0u64 { return .None }
+    let .Some(energy) = stored_energy(cargo) else { return .None }
+    if energy > cap || (energy < cap && !fits_charge(cargo, cap)) { return .None }
+    .Some(Offer {
+        slot: 1u32, cargo: move cargo, maximum: 1u64, price: 0u64, remainder: vacant(),
+        energy, limit: cap,
+    })
+}
+
+pub fn Machine.space(m: Machine, o: Offer) -> u64 {
+    if o.slot == 1u32 { return if m.device.count == 0u64 { 1u64 } else { 0u64 } }
+    if m.fuel.count == 0u64 { return o.maximum }
+    if m.price == 0u64 || !same_kind(m.fuel, o.cargo) || m.fuel.count >= o.maximum { return 0u64 }
+    o.maximum - m.fuel.count
+}
+
+pub fn Machine.accept(mut m: Machine, move o: Offer, n: u64) {
+    if o.slot == 0u32 {
+        o.cargo.count = m.fuel.count + n
+        m.fuel = move o.cargo
+        m.price = o.price
+        m.fuel_limit = o.maximum
+        m.remainder = move o.remainder
+    } else {
+        o.cargo.count = 1u64
+        m.device = move o.cargo
+        m.energy = o.energy
+        m.limit = o.limit
+    }
+    m.touch()
+}
+
+pub fn Machine.handle(m: Machine, slot: u32) -> Option<marrow.StackHandle> needs { marrow.WorldWrite } {
+    if slot == 0u32 { return live_stack(m.fuel) }
+    if slot == 1u32 { return live_stack(m.device) }
+    .None
+}

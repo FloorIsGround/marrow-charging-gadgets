@@ -1,0 +1,25 @@
+namespace charginggadgets
+
+// The battery is a per-stack override of the base ItemDef. Only the three
+// Mining Gadgets tools use this private key. Never infer capacity for an
+// unrelated item from a similarly named component.
+pub const BATTERY_KEY: str = "mininggadgets:energy_capacity"
+pub const MINING_BASE: u64 = 1000000u64
+
+pub fn mining_gadget(item: u64) -> bool {
+    item == prim.id_hash_full("mininggadgets:mininggadget")
+        || item == prim.id_hash_full("mininggadgets:mininggadget_simple")
+        || item == prim.id_hash_full("mininggadgets:mininggadget_fancy")
+}
+
+pub fn mining_capacity(c: Cargo) -> u64 {
+    let .Some(p) = read_patch(c) else { return 0u64 }
+    let .Some(raw) = p.get_payload(BATTERY_KEY) else { return MINING_BASE }
+    // This particular extension has a single tagged i64 representation.
+    // Other integer encodings remain valid for the standard FE component.
+    let .Some(fe) = component.decode_energy_i64(raw) else { return 0u64 }
+    if fe != 1000000i64 && fe != 2000000i64 && fe != 5000000i64 && fe != 10000000i64 { return 0u64 }
+    let canonical = component.encode_energy_i64(fe)
+    if !std.bytes.eq(raw, canonical.view_of()) { return 0u64 }
+    fe.to_u64()
+}

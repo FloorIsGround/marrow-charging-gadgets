@@ -1,0 +1,22 @@
+namespace chargingfault
+
+pub fn on_init() {}
+
+pub fn on_service_call(_caller_slot: u32, _caps: u64, _service: u64, op: u16, req: [u8]) -> Vec<u8> needs { marrow.Core } {
+    if op == 5u16 { return [1u8, 0u8, 0u8, 0u8] }
+    if op == 1u16 {
+        let reply = Vec.filled<u8>(24u64, 0u8)
+        reply[0u64] = 1u8
+        reply[10u64] = 3u8
+        return move reply
+    }
+    if op == 2u16 && req.len() >= 36u64 {
+        let reply = Vec.filled<u8>(8u64, 0u8)
+        reply[0u64] = 1u8
+        wire.put_u32_le(mut reply.view_of_mut(), 4u64, wire.get_u16_le(req, 2u64).to_u32())
+        marrow.Core.log(.Info, "Test host accepted wake")
+        return move reply
+    }
+    if op == 4u16 { marrow.Core.log(.Info, "Test host refused drain") }
+    [1u8, 0u8, 4u8, 0u8]
+}

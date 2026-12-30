@@ -1,0 +1,72 @@
+namespace station_unload
+
+// The control block lives in another column. Neither this observer nor the
+// charger adds tickets. Count both FULL and mirrored ticks independently.
+priv struct Reading {
+    priv phase: u32
+    priv start: i64
+    priv mirrored: i64
+    priv full: i64
+    priv away: i64
+    priv seen: u32
+}
+
+priv fn empty() -> Reading {
+    Reading { phase: 0u32, start: 0i64, mirrored: 0i64, full: 0i64, away: 0i64, seen: 0u32 }
+}
+
+priv fn stored() -> i64 needs { marrow.WorldRead } {
+    let out = [marrow.port_slot_view_empty()]
+    let n = marrow.WorldRead.port_slots_query(0i32, 1027i32, 200i32, -1021i32, prim.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, 0u32, mut out)
+    if n != 1u32 || out[0u64].resource_hash != marrow.PORT_ENERGY_RESOURCE_HASH { return -1i64 }
+    out[0u64].amount
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
+    let .Some(l) = marrow.state_claim_server<Reading>(empty) else { return }
+    defer marrow.state_release(move l)
+    if l.value.phase == 3u32 || !marrow.WorldRead.is_loaded(0i32, 0i32, 0i32) { return }
+    let block = marrow.WorldRead.get_block(0i32, 0i32, 204i32, 2i32)
+    let .Some(info) = marrow.WorldRead.block_meta(block) else { return }
+    let .Some(t) = marrow.WorldRead.server_tick_state() else { return }
+    let mirror = marrow.WorldRead.is_loaded(0i32, 64i32, -64i32)
+    let full = marrow.WorldRead.heightmap_y(0i32, marrow.HEIGHTMAP_WORLD_SURFACE, 1027i32, -1021i32).is_some()
+    if l.value.phase == 0u32 {
+        if info.block_hash != prim.id_hash_full("minecraft:gold_block") || t.runs_normally || !mirror || !full { return }
+        let fe = stored()
+        if fe < 625i64 || fe >= 150000i64 || fe % 625i64 != 0i64 { return }
+        l.value.start = fe
+        l.value.phase = 1u32
+        marrow.Core.log(.Info, "CG_LOADED_INITIAL fe=${fe}")
+        return
+    }
+    let flags = (if mirror { 1u32 } else { 0u32 }) | (if full { 2u32 } else { 0u32 })
+    let bit = 1u32 << flags
+    if (l.value.seen & bit) == 0u32 {
+        l.value.seen |= bit
+        marrow.Core.log(.Info, "CG_RESIDENCE full=${full} mirrored=${mirror}")
+    }
+    if t.runs_normally {
+        if full { l.value.full += 1i64 }
+        if mirror { l.value.mirrored += 1i64 }
+        if l.value.phase == 2u32 && !full && !mirror { l.value.away += 1i64 }
+        return
+    }
+    if l.value.phase == 1u32 && info.block_hash == prim.id_hash_full("minecraft:lapis_block") && !full && !mirror {
+        l.value.phase = 2u32
+        marrow.Core.log(.Info, "CG_UNLOADED full_ticks=${l.value.full} mirrored_ticks=${l.value.mirrored}")
+    }
+    if info.block_hash != prim.id_hash_full("minecraft:diamond_block") || !mirror || !full { return }
+    let fe = stored()
+    let expected = l.value.start + 625i64 * l.value.full
+    if l.value.away == 120i64 && fe == expected && l.value.mirrored == l.value.full {
+        marrow.Core.log(.Info, "CG_RELOADED exact=120 fe=${fe}")
+    } else {
+        marrow.Core.log(.Error, "CG_WRONG away=${l.value.away} charged=${fe} expected=${expected} full=${l.value.full} mirror=${l.value.mirrored}")
+    }
+    l.value.phase = 3u32
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<Reading>()
+}

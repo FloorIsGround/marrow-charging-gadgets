@@ -1,0 +1,28 @@
+import sys
+
+import client as c
+
+c.scenario("charging_ports")
+c.setup([])
+c.use()
+c.cmd("tick freeze")
+c.wait(8)
+c.cmd("setblock 1 64 4 minecraft:gold_block")
+c.wait(12)
+c.add(type="tree_has", label="Energy 1/1000000 FE")
+c.hover(443, 143)
+c.shot("one_fe")
+c.close()
+c.cmd("tick step 1t")
+c.wait(8)
+c.cmd("tick step 63t")
+c.wait(40)
+c.wait(40)
+c.add(type="block_state", pos=[0, 64, 4], block=c.S, props={"active": False})
+c.use()
+c.hover(247, 148)
+c.shot("after_port")
+c.add(type="tree_has", label="Energy 40001/1000000 FE")
+c.close()
+c.cmd("tick unfreeze")
+c.save(sys.argv[1])

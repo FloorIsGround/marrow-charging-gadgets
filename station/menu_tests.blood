@@ -1,0 +1,182 @@
+namespace charginggadgets
+
+pub fn fixture_viewer(pid: u32) -> Viewer {
+    Viewer { player: pid, pos: test_location(), generation: pid * 10u32, sequence: 0u64, sent: 0u64, grace: 0u32 }
+}
+
+pub fn fixture_menu(v: Viewer) -> marrow.PlayerOpenMenu {
+    marrow.PlayerOpenMenu {
+        owner_mod_hash: prim.id_hash_full("charginggadgets"), screen_id: SCREEN, is_vanilla_container: false,
+        has_pos: true, dim: v.pos.dim, x: v.pos.x, y: v.pos.y, z: v.pos.z, session_gen: v.generation,
+    }
+}
+
+test "gesture codec rejects replays, truncation, invented slots and malformed drags" {
+    let g = gesture(29u8, .QuickCraft, 4i32)
+    g.drag.push(0u8)
+    g.drag.push(2u8)
+    let packet = encode_click(90u32, 58u64, g)
+    assert decode_click(packet.view_of(), 90u32, 57u64).is_some()
+    assert decode_click(packet.view_of(), 90u32, 58u64).is_none()
+    assert decode_click(packet.view_of(), 91u32, 57u64).is_none()
+    for n in 0u64..packet.len() { assert decode_click(packet.view_of()[0u64..n], 90u32, 57u64).is_none() }
+    packet[15u64] = 2u8
+    assert decode_click(packet.view_of(), 90u32, 57u64).is_none()
+    packet[15u64] = 38u8
+    assert decode_click(packet.view_of(), 90u32, 57u64).is_none()
+    let bad = encode_click(90u32, 58u64, gesture(0u8, .SwapHotbar, 41i32))
+    assert decode_click(bad.view_of(), 90u32, 57u64).is_none()
+    let good = encode_click(90u32, 58u64, gesture(1u8, .SwapHotbar, 40i32))
+    assert decode_click(good.view_of(), 90u32, 57u64).is_some()
+    good[12u64] = 39u8
+    assert decode_click(good.view_of(), 90u32, 57u64).is_none()
+}
+
+test "screen geometry, exact power, subsecond time and slot identity" {
+    let p = origin(640.0f32, 360.0f32)
+    assert p.x == 232.0f32 && p.y == 97.0f32
+    assert p.slot(0u64).x == 296.0f32 && p.slot(1u64).x == 350.0f32
+    assert p.slot(2u64).y == 180.0f32 && p.slot(29u64).y == 238.0f32
+    assert fill_height(0u64) == 0u32 && fill_height(1u64) == 1u32
+    assert fill_height(500000u64) == 35u32 && fill_height(CAPACITY) == 70u32
+    assert energy_text(0u64) == "0" && energy_text(1001u64) == "1,001"
+    assert energy_text(41000u64) == "41,000" && energy_text(CAPACITY) == "1,000,000"
+    assert burn_time(100000u64) == "Burn time left 8.00s"
+    assert burn_time(625u64) == "Burn time left 0.05s"
+    assert inventory_index(2u64) == 9u16 && inventory_index(28u64) == 35u16
+    assert inventory_index(29u64) == 0u16 && inventory_index(37u64) == 8u16
+    let m = test_queued(12u64)
+    let _ = m.settle(12u64)
+    let packet = encode_display(fixture_viewer(5u32), m)
+    for n in 0u64..packet.len() { assert decode_display(packet.view_of()[0u64..n]).is_none() }
+    if decode_display(packet.view_of()) is .Some(d) {
+        assert d.tank == m.tank && d.fuel.count == 11u64 && d.device.count == 0u64
+    } else { assert false }
+}
+
+test "survival gestures move real inventory, reject invalid slots and return the cursor on close" {
+    let s = marrow.sim_new()
+    let p = test_location()
+    let _ = marrow.sim_add_player(s, 1u32, p.dim, p.center())
+    test_fuel(s, "minecraft:coal", 1600i32, 0u64)
+    let coal = prim.id_hash_full("minecraft:coal")
+    let tool = prim.id_hash_full("buildinggadgets2:gadget_building")
+    marrow.sim_set_item_max_stack(s, tool, 0u32, 1u32)
+    provide { marrow.SimHost(s) } {
+        let db = new_store()
+        let i = db.get_or_create(p)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stack(coal, 0u32, 5u64))
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, stack(tool, 0u32, 1u64))
+        assert click(mut db, i, 1u32, gesture(29u8, .PickupRight, 0i32), false)
+        assert marrow.WorldRead.player_slot_get(1u32, 41u16).amount == 3i64
+        assert !click(mut db, i, 1u32, gesture(1u8, .PickupLeft, 0i32), false)
+        assert marrow.WorldRead.player_slot_get(1u32, 41u16).amount == 3i64
+        assert click(mut db, i, 1u32, gesture(0u8, .PickupRight, 0i32), false)
+        assert db.machines[i].fuel.count == 1u64
+        return_cursor(1u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 4i64
+        assert click(mut db, i, 1u32, gesture(29u8, .QuickMove, 0i32), false)
+        assert db.machines[i].fuel.count == 5u64
+        assert !click(mut db, i, 1u32, gesture(0u8, .CloneCreative, 0i32), false)
+        assert click(mut db, i, 1u32, gesture(30u8, .QuickMove, 0i32), false)
+        assert db.machines[i].device.item == tool
+        db.tick(true)
+        assert db.machines[i].energy == 625u64
+        assert click(mut db, i, 1u32, gesture(1u8, .QuickMove, 0i32), false)
+        let back = marrow.WorldRead.player_slot_get(1u32, 8u16)
+        assert back.key.bits == tool
+        if capture(back) is .Some(saved) { assert stored_energy(saved) == .Some(625u64) }
+        else { assert false }
+        assert db.machines[i].device.count == 0u64
+    }
+    marrow.sim_close(move s)
+}
+
+test "two authenticated viewers share state, old menus and duplicate clicks are rejected" {
+    let s = marrow.sim_new()
+    let p = test_location()
+    let id = prim.id_hash_full(STATION)
+    marrow.sim_set_block_meta(s, 100u32, .Some(marrow.BlockMeta {
+        block_hash: id, block_item_hash: id, clone_item_hash: id, fluid_hash: 0u64,
+        fluid_bucket_hash: 0u64, host_state_id: 100u32, light_emission: 0u8, flags: 0u8,
+    }))
+    let db = new_store()
+    let i = db.add(test_queued(6u64))
+    test_fuel(s, "minecraft:coal", 1600i32, 0u64)
+    for pid in [2u32, 3u32] {
+        let _ = marrow.sim_add_player(s, pid, p.dim, p.center())
+        let vitals = marrow.player_vitals_empty()
+        vitals.health = 20.0f32
+        vitals.game_mode = marrow.GAME_MODE_SURVIVAL
+        marrow.sim_set_player_vitals(s, pid, .Some(vitals))
+        let v = fixture_viewer(pid)
+        assert marrow.sim_set_player_open_menu(s, pid, .Some(fixture_menu(v)))
+        db.menus.push(v)
+    }
+    db.machines[i].viewers = 2u64
+    let first = encode_click(20u32, 1u64, gesture(0u8, .PickupRight, 0i32))
+    let second = encode_click(30u32, 1u64, gesture(0u8, .QuickMove, 0i32))
+    provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, 100u32)
+        assert !db.input(3u32, first.view_of())
+        assert db.input(2u32, first.view_of())
+        assert !db.input(2u32, first.view_of())
+        assert db.machines[i].fuel.count == 3u64
+        assert db.input(3u32, second.view_of())
+        assert db.machines[i].fuel.count == 0u64
+        assert marrow.WorldRead.player_slot_get(2u32, 41u16).amount == 3i64
+        assert marrow.WorldRead.player_slot_get(3u32, 8u16).amount == 3i64
+        db.chunk_event(p.chunk(), false)
+        assert db.menus.is_empty() && !db.machines[i].loaded && db.machines[i].viewers == 0u64
+    }
+    marrow.sim_close(move s)
+}
+
+test "drag, gather, number key, offhand and creative gating use the native session" {
+    let p = test_location()
+    let stacks = [storage.SlotStack.empty(); 40]
+    stacks[CURSOR] = storage.SlotStack.new(24u64, 6i32, 64i32, 7u32)
+    let s = projected(7u32, p, stacks)
+    let g = gesture(2u8, .QuickCraft, 0i32)
+    g.drag = [2u8, 3u8, 4u8]
+    assert project_gesture(mut s, g, false)
+    assert s.carried.is_empty()
+    for k in 2u64..5u64 { assert s.slots[k].count == 2i32 && s.slots[k].meta_id == 7u32 }
+    s.screen_rev = 0u32
+    assert project_gesture(mut s, gesture(4u8, .SwapHotbar, 5i32), false)
+    assert s.slots[34u64].count == 2i32 && s.slots[4u64].is_empty()
+    s.screen_rev = 0u32
+    assert project_gesture(mut s, gesture(34u8, .SwapHotbar, 40i32), false)
+    assert s.slots[OFFHAND].count == 2i32
+    s.screen_rev = 0u32
+    assert !project_gesture(mut s, gesture(2u8, .CloneCreative, 0i32), false)
+    assert project_gesture(mut s, gesture(2u8, .PickupLeft, 0i32), false)
+    s.screen_rev = 0u32
+    assert project_gesture(mut s, gesture(2u8, .PickupAll, 0i32), false)
+    assert s.carried.count + s.slots[OFFHAND].count == 6i32
+    assert s.slots[2u64].is_empty() && s.slots[3u64].is_empty()
+    s.screen_rev = 0u32
+    s.carried = storage.SlotStack.empty()
+    s.slots[2u64] = storage.SlotStack.new(24u64, 1i32, 64i32, 7u32)
+    assert project_gesture(mut s, gesture(2u8, .CloneCreative, 0i32), true)
+    assert s.carried.count == 64i32
+}
+
+test "outside slot accepts only single or whole cursor drops" {
+    for a in [storage.SlotAction.PickupLeft, storage.SlotAction.PickupRight] {
+        let g = gesture(OUTSIDE, a, 0i32)
+        let packet = encode_click(12u32, 2u64, g)
+        assert decode_click(packet.view_of(), 12u32, 1u64).is_some()
+        let input = [storage.SlotStack.empty(); 40]
+        input[CURSOR] = storage.SlotStack.new(77u64, 3i32, 64i32, 5u32)
+        let s = projected(5u32, test_location(), input)
+        assert project_gesture(mut s, g, false)
+        assert s.dropped_items.len() == 1u64 && s.dropped_items[0u64].meta_id == 5u32
+        assert s.dropped_items[0u64].count == (if a == .PickupLeft { 3i32 } else { 1i32 })
+        assert s.dropped_items[0u64].count + s.carried.count == 3i32
+    }
+    for a in [storage.SlotAction.QuickMove, storage.SlotAction.SwapHotbar, storage.SlotAction.CloneCreative, storage.SlotAction.ThrowAll] {
+        let packet = encode_click(12u32, 2u64, gesture(OUTSIDE, a, 0i32))
+        assert decode_click(packet.view_of(), 12u32, 1u64).is_none()
+    }
+}

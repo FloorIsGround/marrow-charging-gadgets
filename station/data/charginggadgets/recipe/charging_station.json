@@ -1,0 +1,12 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "redstone",
+  "pattern": ["iri", "drd", "ili"],
+  "key": {
+    "i": "#c:ingots/iron",
+    "r": "#c:dusts/redstone",
+    "d": "#c:gems/lapis",
+    "l": "#c:storage_blocks/coal"
+  },
+  "result": {"id": "charginggadgets:charging_station", "count": 1}
+}

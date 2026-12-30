@@ -1,0 +1,84 @@
+namespace charginggadgets
+
+// Whole-grid model. Include input classification, queue construction, each
+// wake, and settlement of any unfinished stations at the observation cut.
+// Inventory, components, rendering and host calls are outside this timing.
+@derive(Copy, Eq)
+priv struct Cell {
+    tank: Tank
+    pieces: u64
+    demand: u64
+    last: u64
+}
+
+priv fn settle_cell(mut cell: Cell, now: u64, fast: bool) {
+    let p = if fast {
+        advance(cell.tank, 20000u64, cell.pieces, cell.demand, now - cell.last)
+    } else {
+        reference_step(cell.tank, 20000u64, cell.pieces, cell.demand)
+    }
+    cell.pieces -= p.consumed
+    cell.demand -= p.charged
+    cell.tank = p.tank
+    cell.last = now
+}
+
+priv fn grid(scheduled: bool, active_every: u64, n: u64, horizon: u64, offset: u64) -> (u64, u64) {
+    let cells: Vec<Cell> = Vec.with_capacity<Cell>(n)
+    let queue = Schedule.new()
+    let t = std.perf.now_ns()
+    for i in 0u64..n {
+        let key = i + offset
+        let active = key % active_every == 0u64
+        let pieces = if active { 1u64 + key / active_every % 64u64 } else { 0u64 }
+        let demand = if active && key / active_every % 3u64 == 0u64 { 1000000u64 } else { 0u64 }
+        let tank = empty_tank()
+        if !active && key % 2u64 == 0u64 { tank.stored = CAPACITY }
+        cells.push(Cell { tank, pieces, demand, last: 0u64 })
+        if scheduled && work_ticks(tank, 20000u64, pieces, demand) != 0u64 {
+            queue.set(i, 1u64)
+        }
+    }
+    for tick in 1u64..(horizon + 1u64) {
+        if scheduled {
+            if queue.is_empty() { break }
+            let due = queue.take(tick)
+            for i in due {
+                settle_cell(mut cells[i], tick, true)
+                let next = work_ticks(cells[i].tank, 20000u64, cells[i].pieces, cells[i].demand)
+                if next != 0u64 { queue.set(i, tick + next) }
+            }
+        } else {
+            for i in 0u64..n { settle_cell(mut cells[i], tick, false) }
+        }
+    }
+    let checksum = 0u64
+    for i in 0u64..n {
+        if scheduled && queue.pending(i) { settle_cell(mut cells[i], horizon, true) }
+        let c = cells[i]
+        checksum += c.tank.stored * 37u64 + c.tank.original + c.tank.prepaid * 7u64 + c.pieces * 31u64 + c.demand
+    }
+    (checksum.black_box(), std.perf.now_ns() - t)
+}
+
+pub fn measure_grid() -> u8 needs { std.sys.Stdio } {
+    let horizon = 1600u64
+    let n = 2048u64
+    for stride in [16u64, 1u64] {
+        let _ = grid(false, stride, 128u64, horizon, 0u64)
+        let _ = grid(true, stride, 128u64, horizon, 0u64)
+        for trial in 0u64..8u64 {
+            let first = trial % 2u64 == 0u64
+            let (a, a_ns) = grid(!first, stride, n, horizon, trial)
+            let (b, b_ns) = grid(first, stride, n, horizon, trial)
+            if a != b { return 1u8 }
+            let order = if first { "reference-first" } else { "batch-first" }
+            let simple = if first { a_ns } else { b_ns }
+            let batch = if first { b_ns } else { a_ns }
+            try {
+                std.sys.Stdio.write_out("grid-1-in-${stride},${horizon},${n},${trial},${order},${simple},${batch},${a}\n")?
+            } catch { _ => return 2u8 }
+        }
+    }
+    0u8
+}

@@ -1,0 +1,69 @@
+namespace charginggadgets
+
+// The local clock advances one simulation step at a time. A map keyed by the
+// exact step gives constant expected lookup even for widely separated alarms.
+// The reverse index lets edits and unloads remove a station without scanning
+// its peers or leaving stale entries behind.
+@derive(Copy, Eq)
+priv struct Entry {
+    when: u64
+    offset: u64
+}
+
+pub struct Schedule {
+    priv by_time: Map<u64, Vec<u64>>
+    priv by_station: Map<u64, Entry>
+}
+
+pub fn Schedule.new() -> Schedule {
+    Schedule { by_time: Map.new<u64, Vec<u64>>(), by_station: Map.new<u64, Entry>() }
+}
+
+pub fn Schedule.len(q: Schedule) -> u64 {
+    q.by_station.len()
+}
+
+pub fn Schedule.is_empty(q: Schedule) -> bool {
+    q.by_station.len() == 0u64
+}
+
+pub fn Schedule.pending(q: Schedule, id: u64) -> bool {
+    q.by_station.contains(id)
+}
+
+pub fn Schedule.deadline(q: Schedule, id: u64) -> Option<u64> {
+    let .Some(entry) = q.by_station.lookup(id) else { return .None }
+    .Some(entry.when)
+}
+
+pub fn Schedule.cancel(mut q: Schedule, id: u64) {
+    let .Some(entry) = q.by_station.remove(id) else { return }
+    let .Some(list) = q.by_time.remove(entry.when) else { return }
+    let last = list.len() - 1u64
+    if last != entry.offset {
+        let moved = list[last]
+        list[entry.offset] = moved
+        let _ = q.by_station.insert(moved, entry)
+    }
+    if last > 0u64 {
+        list.truncate(last)
+        let _ = q.by_time.insert(entry.when, move list)
+    }
+}
+
+pub fn Schedule.set(mut q: Schedule, id: u64, when: u64) {
+    if q.deadline(id) is .Some(previous) {
+        if previous == when { return }
+        q.cancel(id)
+    }
+    let list = q.by_time.remove(when) ?? Vec.new<u64>()
+    let _ = q.by_station.insert(id, Entry { when, offset: list.len() })
+    list.push(id)
+    let _ = q.by_time.insert(when, move list)
+}
+
+pub fn Schedule.take(mut q: Schedule, now: u64) -> Vec<u64> {
+    let .Some(list) = q.by_time.remove(now) else { return [] }
+    for id in list { let _ = q.by_station.remove(id) }
+    move list
+}

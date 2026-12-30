@@ -1,0 +1,181 @@
+namespace charginggadgets
+
+/// The host's menu generation prevents a packet for an old session from
+/// changing a newly opened station, even if the coordinates are reused.
+@derive(Copy, Eq)
+pub struct Viewer {
+    pub player: u32
+    pub pos: Location
+    pub generation: u32
+    pub sequence: u64
+    pub sent: u64
+    pub grace: u32
+}
+
+pub struct Store {
+    pub now: u64
+    pub machines: Vec<Machine>
+    pub positions: Map<Location, u64>
+    pub chunks: Map<Chunk, Vec<Location>>
+    pub chunk_seq: u64
+    pub pending_loads: Map<Chunk, u8>
+    pub deadlines: Alarms
+    pub menus: Vec<Viewer>
+    pub devices: Catalog
+    pub dirty: bool
+    pub blocked: bool
+    pub checkpoint: u64
+    pub bank: u8
+}
+
+pub fn new_store() -> Store {
+    Store {
+        now: 0u64, machines: [], positions: Map.new<Location, u64>(),
+        chunks: Map.new<Chunk, Vec<Location>>(), chunk_seq: 0u64, pending_loads: Map.new<Chunk, u8>(),
+        deadlines: Alarms.new(),
+        menus: [], devices: blank_catalog(), dirty: false, blocked: false,
+        checkpoint: NEVER, bank: 0u8,
+    }
+}
+
+pub fn Store.add(mut db: Store, move m: Machine) -> u64 {
+    let p = m.pos
+    if db.positions.lookup(p) is .Some(i) { return i }
+    let i = db.machines.len()
+    db.machines.push(move m)
+    let _ = db.positions.insert(p, i)
+    let c = p.chunk()
+    let members = db.chunks.remove(c) ?? Vec.new<Location>()
+    members.push(p)
+    let _ = db.chunks.insert(c, move members)
+    i
+}
+
+pub fn Store.changed(mut db: Store) {
+    db.dirty = true
+    if db.checkpoint == NEVER { db.checkpoint = db.now + 40u64 }
+}
+
+/// There is no entry for empty, full, exhausted or unloaded machines. An
+/// inventory edit starts with one prompt wake, then only the last useful
+/// tick is scheduled. A viewer temporarily shortens that interval to one.
+pub fn Store.plan(mut db: Store, i: u64, immediate: bool) {
+    let remaining = db.machines[i].remaining()
+    if !db.machines[i].loaded || remaining == 0u64 {
+        db.deadlines.cancel(i)
+        return
+    }
+    let delta = if immediate || db.machines[i].viewers != 0u64 { 1u64 } else { remaining }
+    let deadline = db.now + delta
+    db.deadlines.set(i, deadline, db.machines[i].pos.chunk(), delta > 1u64)
+}
+
+pub fn Store.forget(mut db: Store, i: u64) {
+    let p = db.machines[i].pos
+    let _ = db.positions.remove(p)
+    db.deadlines.cancel(i)
+    let c = p.chunk()
+    if db.chunks.remove(c) is .Some(members) {
+        for n in 0u64..members.len() {
+            if members[n] == p {
+                members.swap(n, members.len() - 1u64)
+                members.truncate(members.len() - 1u64)
+                break
+            }
+        }
+        if !members.is_empty() { let _ = db.chunks.insert(c, move members) }
+        else { let _ = db.pending_loads.remove(c) }
+    }
+    let last = db.machines.len() - 1u64
+    if last != i {
+        let deadline = db.deadlines.deadline(last)
+        db.deadlines.cancel(last)
+        db.machines.swap(i, last)
+        let other = db.machines[i].pos
+        let _ = db.positions.insert(other, i)
+        if deadline is .Some(t) { db.deadlines.set(i, t, other.chunk(), t > db.now + 1u64) }
+    }
+    db.machines.truncate(last)
+    db.changed()
+}
+
+pub fn state_at(p: Location) -> Option<u32> needs { marrow.WorldRead } {
+    let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    let .Some(meta) = marrow.WorldRead.block_meta(state) else { return .None }
+    if meta.block_hash != prim.id_hash_full(STATION) { return .None }
+    .Some(state)
+}
+
+/// Never write the block on a late tick if a different block replaced it.
+pub fn refresh_light(mut m: Machine) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !m.loaded { return }
+    let active = m.remaining() > 0u64
+    if m.visible is .Some(v) { if v == active { return } }
+    let p = m.pos
+    let .Some(state) = state_at(p) else { return }
+    let value = if active { "true" } else { "false" }
+    let .Some(desired) = marrow.WorldRead.block_state_with(state, "active", value) else { return }
+    if desired != state {
+        marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, desired)
+    }
+    m.visible = .Some(active)
+}
+
+pub fn Store.settle(mut db: Store, i: u64) -> bool {
+    let now = db.now
+    let changed = db.machines[i].settle(now)
+    if changed { db.dirty = true }
+    changed
+}
+
+pub fn Store.edited(mut db: Store, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    db.machines[i].last = db.now
+    db.changed()
+    db.plan(i, true)
+    refresh_light(mut db.machines[i])
+}
+
+pub fn Store.attach(mut db: Store, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if db.machines[i].loaded { return }
+    db.machines[i].last = db.now
+    db.machines[i].loaded = true
+    db.machines[i].visible = .None
+    register_ports(db.machines[i].pos)
+    db.plan(i, true)
+    refresh_light(mut db.machines[i])
+}
+
+pub fn Store.detach(mut db: Store, i: u64) needs { marrow.WorldWrite } {
+    if !db.machines[i].loaded { return }
+    let _ = db.settle(i)
+    db.machines[i].loaded = false
+    db.machines[i].visible = .None
+    db.deadlines.cancel(i)
+    unregister_ports(db.machines[i].pos)
+}
+
+pub fn Store.get_or_create(mut db: Store, p: Location) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = if db.positions.lookup(p) is .Some(existing) {
+        existing
+    } else {
+        db.changed()
+        let now = db.now
+        db.add(machine(p, now))
+    }
+    db.attach(i)
+    i
+}
+
+/// No wall time, game-time subtraction or forced tickets. Only a normal
+/// vanilla simulation tick (including a frozen single-step) advances now.
+pub fn Store.tick(mut db: Store, runs: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !runs { return }
+    db.now += 1u64
+    let ready = db.deadlines.take(db.now, db.machines.view_of())
+    for i in ready {
+        if !db.machines[i].loaded { continue }
+        let _ = db.settle(i)
+        refresh_light(mut db.machines[i])
+        db.plan(i, false)
+    }
+}

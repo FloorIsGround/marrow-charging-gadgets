@@ -1,0 +1,205 @@
+namespace charginggadgets
+
+test "local alarms re-arm and cancel from the middle of a shared deadline" {
+    let a = Schedule.new()
+    for i in 0u64..384u64 { a.set(i, 600000u64) }
+    for i in 0u64..384u64 {
+        if i % 3u64 == 1u64 { a.cancel(i); a.cancel(i) }
+        if i % 3u64 == 2u64 { a.set(i, 1u64); a.set(i, 1u64) }
+    }
+    assert a.len() == 256u64
+    let first = a.take(1u64)
+    assert first.len() == 128u64 && a.len() == 128u64
+    let seen = Map.new<u64, bool>()
+    for i in first {
+        assert i % 3u64 == 2u64 && !seen.contains(i)
+        seen.insert(i, true)
+    }
+    assert a.take(1u64).is_empty() && a.take(599999u64).is_empty()
+    let last = a.take(600000u64)
+    for i in last {
+        assert i % 3u64 == 0u64 && !seen.contains(i)
+        seen.insert(i, true)
+    }
+    assert seen.len() == 256u64 && a.is_empty()
+}
+
+priv fn service_id() -> u64 {
+    marrow.service_hash("blood_marrow.sim_sched_host.v1")
+}
+
+priv fn enable_service(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, tick: u64) {
+    let ok = [1u8, 0u8, 0u8, 0u8]
+    let header = [0u8; 24]
+    header[0u64] = 1u8
+    header[10u64] = 3u8
+    wire.put_u64_le(mut header, 16u64, tick)
+    marrow.sim_register_service_reply(s, service_id(), 5u16, ok)
+    marrow.sim_register_service_reply(s, service_id(), 1u16, header)
+}
+
+priv fn expect_updates(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, changes: [WakeUpdate]) {
+    let req = [0u8; 4100]
+    let n = wake_encode(changes, mut req)
+    let ack = [0u8; 8]
+    ack[0u64] = 1u8
+    wire.put_u32_le(mut ack, 4u64, changes.len().to_u32())
+    assert marrow.sim_register_service_reply_for_request(s, service_id(), 2u16, req[0u64..n], ack)
+}
+
+priv fn expect_drain(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, tick: u64, count: u64, ids: [u64]) {
+    let req = [0u8; 16]
+    req[0u64] = 1u8
+    req[2u64] = 1u8
+    wire.put_u32_le(mut req, 4u64, count.to_u32())
+    wire.put_u32_le(mut req, 8u64, count.to_u32())
+    let out = [0u8; 3088]
+    out[0u64] = 1u8
+    wire.put_u16_le(mut out, 4u64, ids.len().to_u16())
+    wire.put_u64_le(mut out, 8u64, tick)
+    for i in 0u64..ids.len() {
+        wire.put_u64_le(mut out, 16u64 + 24u64 * i, ids[i])
+        // The machine must ignore any elapsed value supplied by a provider.
+        wire.put_u64_le(mut out, 24u64 + 24u64 * i, NEVER)
+        out[35u64 + 24u64 * i] = 5u8
+    }
+    assert marrow.sim_register_service_reply_for_request(s, service_id(), 4u16, req, out[0u64..16u64 + 24u64 * ids.len()])
+}
+
+priv fn test_update(id: u64, c: Chunk, t: u64) -> WakeUpdate {
+    WakeUpdate { node: id + 1u64, dim: c.dim, cx: c.cx, cz: c.cz, due: t, cancel: false }
+}
+
+priv fn cancel_update(id: u64) -> WakeUpdate {
+    WakeUpdate { node: id + 1u64, dim: 0i32, cx: 0i32, cz: 0i32, due: 0u64, cancel: true }
+}
+
+test "absence is latched for the world after the first running tick" {
+    let s = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        let db = new_store()
+        db.tick(false)
+        assert !db.deadlines.checked
+        db.tick(true)
+        assert db.deadlines.checked && !db.deadlines.hosted
+        enable_service(s, 100u64)
+        let i = db.add(test_queued(1u64))
+        db.machines[i].last = db.now
+        db.plan(i, true)
+        for _ in 0u32..31u32 { db.tick(true) }
+        assert !db.deadlines.hosted && db.deadlines.local.deadline(i) == .Some(33u64)
+        db.tick(true)
+        assert db.machines[i].tank.stored == 20000u64
+        assert db.deadlines.is_empty() && !db.deadlines.hosted
+    }
+    marrow.sim_close(move s)
+}
+
+test "the service handles only long waits, cancelling on menu pin or chunk unload" {
+    let s = marrow.sim_new()
+    enable_service(s, 801u64)
+    let c = test_location().chunk()
+    expect_updates(s, [test_update(0u64, c, 832u64)])
+    expect_updates(s, [cancel_update(0u64)])
+    provide { marrow.SimHost(s) } {
+        let db = new_store()
+        let i = db.add(test_queued(1u64))
+        db.plan(i, true)
+        db.tick(true)
+        db.tick(true)
+        assert db.deadlines.hosted && db.deadlines.local.is_empty()
+        assert db.deadlines.deadline(i) == .Some(32u64)
+        for _ in 0u64..52u64 { db.tick(false) }
+        assert db.deadlines.clock == 802u64 && db.now == 2u64
+        assert db.settle(i)
+        db.machines[i].viewers = 1u64
+        db.plan(i, false)
+        for _ in 0u64..3u64 { db.tick(true) }
+        assert db.machines[i].tank.stored == 3125u64 && db.deadlines.local.pending(i)
+        db.machines[i].viewers = 0u64
+        db.plan(i, false)
+        db.tick(true)
+        assert db.deadlines.hosted && db.deadlines.local.is_empty()
+        db.detach(i)
+        assert db.machines[i].tank.stored == 3750u64
+        for _ in 0u64..180u64 { db.tick(true) }
+        assert db.deadlines.hosted && db.deadlines.is_empty()
+        db.attach(i)
+        expect_updates(s, [test_update(0u64, c, 1012u64)])
+        expect_drain(s, 1012u64, 1u64, [1u64])
+        for _ in 0u64..26u64 { db.tick(true) }
+        assert db.deadlines.hosted && db.deadlines.is_empty()
+        assert db.machines[i].tank.stored == 20000u64
+    }
+    marrow.sim_close(move s)
+}
+
+test "a 129-station burst drains in two batches, including a shared deadline" {
+    let s = marrow.sim_new()
+    enable_service(s, 75u64)
+    let db = new_store()
+    let changes: Vec<WakeUpdate> = []
+    let ids: Vec<u64> = []
+    for i in 0u64..129u64 {
+        let m = test_queued(1u64)
+        m.pos.x += i.to_i32()
+        changes.push(test_update(i, m.pos.chunk(), 106u64))
+        ids.push(i + 1u64)
+        assert db.add(move m) == i
+        db.plan(i, true)
+    }
+    expect_updates(s, changes.view_of()[0u64..128u64])
+    expect_updates(s, changes.view_of()[128u64..129u64])
+    expect_drain(s, 106u64, 128u64, ids.view_of()[0u64..128u64])
+    expect_drain(s, 106u64, 1u64, ids.view_of()[128u64..129u64])
+    provide { marrow.SimHost(s) } {
+        for _ in 0u64..31u64 { db.tick(true) }
+        assert db.deadlines.hosted && db.deadlines.len() == 129u64
+        for i in 0u64..129u64 { assert db.machines[i].tank.stored == 625u64 }
+        db.tick(true)
+        assert db.deadlines.hosted && db.deadlines.is_empty()
+        for i in 0u64..129u64 { assert db.machines[i].tank.stored == 20000u64 }
+    }
+    marrow.sim_close(move s)
+}
+
+test "unknown, repeated, early, missed, skewed or failed deliveries recover without replay" {
+    for fault in 0u64..7u64 {
+        let s = marrow.sim_new()
+        enable_service(s, 21u64)
+        let db = new_store()
+        let changes: Vec<WakeUpdate> = []
+        for i in 0u64..3u64 {
+            let m = test_queued(if i == 2u64 { 2u64 } else { 1u64 })
+            m.pos.x += i.to_i32()
+            changes.push(test_update(i, m.pos.chunk(), if i == 2u64 { 84u64 } else { 52u64 }))
+            let _ = db.add(move m)
+            db.plan(i, true)
+        }
+        if fault != 6u64 { expect_updates(s, changes.view_of()) }
+        match fault {
+            0u64 => expect_drain(s, 52u64, 2u64, [1u64, NEVER]),
+            1u64 => expect_drain(s, 52u64, 2u64, [1u64, 1u64]),
+            2u64 => expect_drain(s, 52u64, 2u64, [1u64, 3u64]),
+            3u64 => expect_drain(s, 52u64, 2u64, [2u64]),
+            4u64 => expect_drain(s, 53u64, 2u64, [1u64, 2u64]),
+            _ => {},
+        }
+        provide { marrow.SimHost(s) } {
+            for _ in 0u64..31u64 { db.tick(true) }
+            assert db.deadlines.hosted == (fault != 6u64)
+            db.tick(true)
+            assert !db.deadlines.hosted && db.deadlines.len() == 1u64
+            assert db.deadlines.local.deadline(2u64) == .Some(64u64)
+            for i in 0u64..2u64 {
+                assert db.machines[i].tank.stored == 20000u64
+                assert db.machines[i].revision == 4u64
+            }
+            assert db.machines[2u64].tank.stored == 625u64
+            for _ in 0u64..32u64 { db.tick(true) }
+            assert db.machines[2u64].tank.stored == 40000u64 && db.deadlines.is_empty()
+            assert !db.deadlines.hosted
+        }
+        marrow.sim_close(move s)
+    }
+}

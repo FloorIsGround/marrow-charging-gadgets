@@ -1,0 +1,108 @@
+namespace charginggadgets
+
+pub const CLICKS: str = "charginggadgets:input_v1"
+pub const UPDATES: str = "charginggadgets:station_v1"
+pub const MAX_FRAME: u64 = 65536u64
+
+// Clients send only a gesture. No coordinates, counts, item keys, energy
+// amounts or player identifiers are accepted on this channel.
+pub fn encode_click(generation: u32, sequence: u64, g: Gesture) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(generation)
+    out.push_u64_le(sequence)
+    out.push_byte(g.slot)
+    out.push_byte(match g.action {
+        .PickupLeft => 1u8, .PickupRight => 2u8, .QuickMove => 3u8,
+        .SwapHotbar => 4u8, .CloneCreative => 5u8, .ThrowOne => 6u8,
+        .ThrowAll => 7u8, .PickupAll => 8u8, .QuickCraft => 9u8,
+        .Scroll => 0u8,
+    })
+    out.push_byte(g.param.to_u8())
+    out.push_bytes(g.drag.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_click(raw: [u8], generation: u32, previous: u64) -> Option<Gesture> {
+    if raw.len() < 15u64 || raw.len() > 15u64 + OFFHAND || generation == 0u32
+        || wire.get_u32_le(raw, 0u64) != generation || previous == NEVER
+        || wire.get_u64_le(raw, 4u64) != previous + 1u64 { return .None }
+    let slot = raw[12u64]
+    if slot.to_u64() >= OFFHAND && slot != OUTSIDE { return .None }
+    let a: storage.SlotAction = match raw[13u64] {
+        1u8 => .PickupLeft, 2u8 => .PickupRight, 3u8 => .QuickMove,
+        4u8 => .SwapHotbar, 5u8 => .CloneCreative, 6u8 => .ThrowOne,
+        7u8 => .ThrowAll, 8u8 => .PickupAll, 9u8 => .QuickCraft,
+        _ => return .None,
+    }
+    if slot == OUTSIDE && a != .PickupLeft && a != .PickupRight { return .None }
+    let n = raw[14u64].to_i32()
+    let g = gesture(slot, a, n)
+    if a == .QuickCraft {
+        if (n != 0i32 && n != 4i32 && n != 8i32) || raw.len() < 17u64 { return .None }
+        let mask = 0u64
+        for v in raw[15u64..raw.len()] {
+            if v.to_u64() >= OFFHAND { return .None }
+            let bit = 1u64 << v.to_u64()
+            if (mask & bit) != 0u64 { return .None }
+            mask |= bit
+            g.drag.push(v)
+        }
+    } else {
+        if raw.len() != 15u64 { return .None }
+        if a == .SwapHotbar {
+            if n > 8i32 && n != 40i32 { return .None }
+        } else if n != 0i32 { return .None }
+    }
+    .Some(move g)
+}
+
+pub struct Display {
+    pub generation: u32
+    pub sequence: u64
+    pub tank: Tank
+    pub fuel: Cargo
+    pub device: Cargo
+}
+
+pub fn blank_display() -> Display {
+    Display { generation: 0u32, sequence: 0u64, tank: empty_tank(), fuel: vacant(), device: vacant() }
+}
+
+// Very large patches can still be stored and transferred on the server.
+// Bound the optional preview for each slot to half of the remaining message budget.
+priv fn preview(mut out: std.bytes.Bytes, c: Cargo) {
+    if c.patch.len() > (MAX_FRAME - 68u64) / 2u64 {
+        write_cargo(mut out, plain(c.item, c.count))
+    } else {
+        write_cargo(mut out, c)
+    }
+}
+
+pub fn encode_display(v: Viewer, m: Machine) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(v.generation)
+    b.push_u64_le(v.sequence)
+    b.push_u64_le(m.tank.stored)
+    b.push_u64_le(m.tank.prepaid)
+    b.push_u64_le(m.tank.original)
+    preview(mut b, m.fuel)
+    preview(mut b, m.device)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_display(raw: [u8]) -> Option<Display> {
+    if raw.len() < 68u64 || raw.len() > MAX_FRAME { return .None }
+    let generation = wire.get_u32_le(raw, 0u64)
+    let sequence = wire.get_u64_le(raw, 4u64)
+    let tank = Tank {
+        stored: wire.get_u64_le(raw, 12u64), prepaid: wire.get_u64_le(raw, 20u64),
+        original: wire.get_u64_le(raw, 28u64),
+    }
+    if generation == 0u32 || tank.stored > CAPACITY || tank.prepaid > tank.original
+        || tank.original > fuel_value(2147483647i32) { return .None }
+    let at = 36u64
+    let .Some(fuel) = read_cargo(raw, mut at) else { return .None }
+    let .Some(device) = read_cargo(raw, mut at) else { return .None }
+    if device.count > 1u64 || raw.len() != at { return .None }
+    .Some(Display { generation, sequence, tank, fuel: move fuel, device: move device })
+}

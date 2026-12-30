@@ -1,0 +1,205 @@
+namespace charginggadgets
+
+pub fn on_init() needs { marrow.Core } {
+    marrow.Core.log(.Info, "Charging Gadgets 0.1.0 initialized")
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<Store>()
+    marrow.state_drop_client<Client>()
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.Data } {
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
+    if load_store() is .Some(db) {
+        db.devices = catalog()
+        db.defer_restored_chunks()
+        lease.value = move db
+    } else {
+        lease.value = new_store()
+        lease.value.blocked = true
+        marrow.Core.log(.Error, "Charging Station save unreadable. Disabled updates to protect existing data.")
+    }
+    marrow.state_release(move lease)
+}
+
+pub fn on_world_save() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
+    if !lease.value.blocked && !checkpoint(mut lease.value) {
+        marrow.Core.log(.Error, "Charging Station save failed. Will retry.")
+    }
+    marrow.state_release(move lease)
+}
+
+// A force-loaded column can announce ChunkLoad before WorldLoad restores
+// its station list. During WorldLoad even such a column may not be readable.
+// Reconcile once per distinct owner on ServerTick, even when frozen. Allow a
+// bounded number of additional mirror drains, then rely on the next event.
+pub const LOAD_ATTEMPTS: u8 = 8u8
+
+pub fn Store.defer_restored_chunks(mut db: Store) {
+    let owners = db.chunks.keys()
+    for c in owners { let _ = db.pending_loads.insert(c, LOAD_ATTEMPTS) }
+}
+
+// A column can fall below FULL before vanilla disposes of the in-memory
+// chunk. Watch the server mirror as well as the ordinary lifecycle hooks.
+// Query only affected owners and settle on the previous simulation step.
+// The ring coalesces transitions, so consult its current state on both edges.
+priv fn Store.mirror_edge(mut db: Store, c: Chunk) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !db.chunks.contains(c) { return }
+    let loaded = marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz)
+    if loaded { let _ = db.pending_loads.remove(c) }
+    db.apply_chunk(c, loaded)
+}
+
+pub fn Store.observe_chunks(mut db: Store) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if db.chunks.len() == 0u64 { return }
+    let events = [marrow.chunk_event_empty(); 32]
+    let gap = false
+    for _ in 0u32..(marrow.CHUNK_EVENT_RING_CAP / 32u32) {
+        let n = marrow.WorldRead.chunk_events(db.chunk_seq, mut events)
+        for j in 0u64..n.to_u64() {
+            let e = events[j]
+            if e.seq <= db.chunk_seq { return }
+            if db.chunk_seq != 0u64 && e.seq != db.chunk_seq + 1u64 { gap = true }
+            db.chunk_seq = e.seq
+            if gap || (e.kind_mask & (marrow.CHUNK_EVENT_UNLOAD | marrow.CHUNK_EVENT_LOAD)) == 0u16 { continue }
+            db.mirror_edge(Chunk { dim: e.dim, cx: e.cx, cz: e.cz })
+        }
+        if n.to_u64() < events.len() { break }
+    }
+    // If the host had to overwrite old records, reconcile the known owners
+    // once. Never force-load a chunk to inspect a machine.
+    if gap {
+        let owners = db.chunks.keys()
+        for c in owners { db.mirror_edge(c) }
+    }
+}
+
+pub fn Store.reconcile(mut db: Store) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if db.pending_loads.len() == 0u64 { return }
+    let waiting = db.pending_loads.keys()
+    for c in waiting {
+        let .Some(attempts) = db.pending_loads.remove(c) else { continue }
+        if marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz) {
+            db.apply_chunk(c, true)
+        } else if attempts > 1u8 {
+            let _ = db.pending_loads.insert(c, attempts - 1u8)
+        }
+    }
+}
+
+pub fn Store.chunk_event(mut db: Store, c: Chunk, loaded: bool)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let _ = db.pending_loads.remove(c)
+    if !db.chunks.contains(c) { return }
+    if loaded && !marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz) {
+        let _ = db.pending_loads.insert(c, LOAD_ATTEMPTS)
+        return
+    }
+    db.apply_chunk(c, loaded)
+}
+
+priv fn Store.apply_chunk(mut db: Store, c: Chunk, loaded: bool)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(members) = db.chunks.remove(c) else { return }
+    for p in members {
+        let .Some(i) = db.positions.lookup(p) else { continue }
+        if loaded {
+            db.attach(i)
+        } else {
+            db.close_at(p)
+            db.detach(i)
+        }
+    }
+    let _ = db.chunks.insert(c, move members)
+}
+
+priv fn change_chunk(loaded: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let e = marrow.Core.event_context()
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
+    lease.value.chunk_event(Chunk { dim: e.dim, cx: e.cx, cz: e.cz }, loaded)
+    marrow.state_release(move lease)
+}
+
+pub fn on_chunk_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    change_chunk(true)
+}
+
+pub fn on_chunk_unload() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    change_chunk(false)
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
+    if !lease.value.blocked {
+        lease.value.observe_chunks()
+        lease.value.reconcile()
+        if !lease.value.deadlines.checked || lease.value.deadlines.hosted
+            || !lease.value.deadlines.is_empty() || lease.value.checkpoint != NEVER {
+            let runs = if marrow.WorldRead.server_tick_state() is .Some(t) { t.runs_normally } else { false }
+            lease.value.tick(runs)
+        }
+        if !lease.value.menus.is_empty() { lease.value.sync_menus() }
+        if lease.value.checkpoint <= lease.value.now && !checkpoint(mut lease.value) {
+            marrow.Core.log(.Warn, "Charging Station checkpoint failed. Will retry.")
+        }
+    }
+    marrow.state_release(move lease)
+}
+
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let e = marrow.Core.event_context()
+    if e.block_hash != prim.id_hash_full(STATION) { return }
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
+    if !lease.value.blocked {
+        let _ = lease.value.get_or_create(Location { dim: e.dim, x: e.x, y: e.y, z: e.z })
+    }
+    marrow.state_release(move lease)
+}
+
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let e = marrow.Core.event_context()
+    if e.block_hash != prim.id_hash_full(STATION) || e.player_id == 0u32 { return }
+    if e.item_hash != 0u64 && marrow.WorldRead.player_vitals(e.player_id) is .Some(v) {
+        if (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32 { return }
+    }
+    marrow.Core.cancel_event()
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
+    lease.value.open(e.player_id, Location { dim: e.dim, x: e.x, y: e.y, z: e.z })
+    marrow.state_release(move lease)
+}
+
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let e = marrow.Core.event_context()
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
+    if lease.value.menu(e.player_id) is .Some(j) { lease.value.dismiss(j, false) }
+    marrow.state_release(move lease)
+}
+
+pub fn Store.destroy(mut db: Store, p: Location) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = db.positions.lookup(p) else { return }
+    db.close_at(p)
+    db.detach(i)
+    for slot in 0u32..2u32 {
+        if db.machines[i].handle(slot) is .Some(h) {
+            if marrow.stack_handle_is_empty(h) { continue }
+            if toss(p.dim, p.center(), h) {
+                db.machines[i].remove(slot, h.amount.to_u64())
+                continue
+            }
+        }
+        marrow.Core.log(.Error, "Charging Station drop refused. Preserved the remaining contents at the original position.")
+        db.changed()
+        return
+    }
+    db.forget(i)
+}
+
+pub fn on_block_break_committed(e: marrow.BlockBreakCommittedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if e.block_hash != prim.id_hash_full(STATION) { return }
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
+    lease.value.destroy(Location { dim: e.dim, x: e.x, y: e.y, z: e.z })
+    marrow.state_release(move lease)
+}

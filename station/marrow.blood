@@ -1,0 +1,24 @@
+Mod {
+    id: "charginggadgets"
+    name: "Charging Gadgets (Unofficial Marrow Port)"
+    version: "0.1.0"
+    side: .Both
+    sdk: "^0.3.25"
+    mc: ["26.4.1"]
+    license: "MIT"
+    description: "Burn furnace fuel or supply FE to charge a single item. Independent Marrow port of Direwolf20’s Charging Gadgets."
+    repo: "https://github.com/FloorIsGround/marrow-charging-gadgets"
+    authors: ["Charging Gadgets for Marrow contributors"]
+    contributors: [
+        Credit { name: "Direwolf20", role: "Original mod", homepage: "https://www.curseforge.com/minecraft/mc-mods/charging-gadgets" },
+        Credit { name: "Michael Hillcox and the Charging Gadgets contributors", role: "Upstream contributors", homepage: "https://github.com/Direwolf20-MC/ChargingGadgets" },
+    ]
+    include_c_tags: true
+    caps: [.WorldRead, .WorldWrite, .Machine, .Save, .Net, .Hud, .Input, .Assets]
+    hooks: [
+        .Init, .Shutdown, .WorldLoad, .WorldSave,
+        .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreakCommitted, .BlockInteract,
+        .PortIo, .ServerTick, .PlayerLeave, .NetC2s, .NetS2c, .Hud2d, .ClientTick,
+    ]
+    deps: []
+}

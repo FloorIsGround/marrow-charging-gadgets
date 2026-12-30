@@ -1,0 +1,91 @@
+namespace charginggadgets
+
+// Forward just the wire calls through the real provider's public entrypoint.
+// The player and world services use the SDK simulator. No FFI, networking,
+// Minecraft or serialization of the game world is included in this timing.
+priv layer HostBridge: marrow.Core needs { marrow.Core, marrow.WorldRead } {
+    fn service_exists(service_hash: u64) -> bool {
+        service_hash == marrow.service_hash("blood_marrow.sim_sched_host.v1")
+    }
+    fn service_call(service_hash: u64, op: u16, req: [u8], mut out: [u8]) -> i64 {
+        let reply = marrow_sim_host.on_service_call(7u32, 0u64, service_hash, op, req)
+        if reply.len() > out.len() { return -3i64 }
+        for j in 0u64..reply.len() { out[j] = reply[j] }
+        reply.len().to_i64()
+    }
+    ..
+}
+
+priv fn timed_world(mode: u64, n: u64, stride: u64, sample: u64) -> (u64, u64) {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let db = new_store()
+    for i in 0u64..n {
+        let p = Location { dim: 0i32, x: i.to_i32(), y: 65i32, z: 0i32 }
+        let m = machine(p, 0u64)
+        let k = i + sample
+        m.loaded = true
+        if k % stride == 0u64 {
+            m.price = 20000u64
+            m.fuel = plain(prim.id_hash_full("minecraft:coal"), 1u64 + k / stride % 64u64)
+        }
+        let _ = db.add(move m)
+    }
+    let start = std.perf.now_ns()
+    if mode != 0u64 {
+        for i in 0u64..n { db.plan(i, true) }
+    }
+    provide { marrow.SimHost(s) } {
+        if mode == 2u64 { marrow_sim_host.on_init() }
+        for _ in 0u64..1600u64 {
+            marrow.sim_advance_tick(s)
+            if mode != 0u64 { db.observe_chunks(); db.reconcile() }
+            if mode == 0u64 {
+                for i in 0u64..n {
+                    let r = reference_step(db.machines[i].tank, db.machines[i].price, db.machines[i].fuel.count, 0u64)
+                    db.machines[i].tank = r.tank
+                    db.machines[i].fuel.count -= r.consumed
+                }
+            } else if mode == 1u64 {
+                db.tick(true)
+            } else {
+                marrow_sim_host.on_server_tick()
+                provide { HostBridge } { db.tick(true) }
+            }
+        }
+        if mode == 2u64 { marrow_sim_host.on_shutdown() }
+    }
+    let elapsed = std.perf.now_ns() - start
+    assert db.deadlines.hosted == (mode == 2u64) && db.deadlines.is_empty()
+    let sum = 0u64
+    for i in 0u64..n {
+        let t = db.machines[i].tank
+        sum += t.stored * 37u64 + t.prepaid * 7u64 + db.machines[i].fuel.count * 31u64
+    }
+    (sum.black_box(), elapsed)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("active_every,count,ticks,trial,first,reference_ns,local_ns,hosted_ns,checksum\n")?
+    } catch { _ => return 2u8 }
+    for stride in [16u64, 1u64] {
+        for mode in 0u64..3u64 { let _ = timed_world(mode, 64u64, stride, 0u64) }
+        for trial in 0u64..6u64 {
+            let elapsed = [0u64; 3]
+            let sum = 0u64
+            let first = trial % 3u64
+            for j in 0u64..3u64 {
+                let which = (first + (if trial < 3u64 { j } else { 3u64 - j })) % 3u64
+                let (result, t) = timed_world(which, 2048u64, stride, trial.black_box())
+                if j != 0u64 && sum != result { return 1u8 }
+                sum = result
+                elapsed[which] = t
+            }
+            try {
+                std.sys.Stdio.write_out("${stride},2048,1600,${trial},${first},${elapsed[0u64]},${elapsed[1u64]},${elapsed[2u64]},${sum}\n")?
+            } catch { _ => return 2u8 }
+        }
+    }
+    0u8
+}

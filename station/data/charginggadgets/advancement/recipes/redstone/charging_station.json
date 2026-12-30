@@ -1,0 +1,9 @@
+{
+  "parent": "minecraft:recipes/root",
+  "criteria": {
+    "diamond": {"trigger": "minecraft:inventory_changed", "conditions": {"items": [{"items": "#c:gems/diamond"}]}},
+    "known": {"trigger": "minecraft:recipe_unlocked", "conditions": {"recipes": "charginggadgets:charging_station"}}
+  },
+  "requirements": [["diamond", "known"]],
+  "rewards": {"recipes": ["charginggadgets:charging_station"]}
+}

@@ -1,0 +1,292 @@
+namespace charginggadgets
+
+pub fn test_location() -> Location {
+    Location { dim: -1i32, x: -17i32, y: 70i32, z: 31i32 }
+}
+
+pub fn test_fuel(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str, ticks: i32, after: u64) {
+    let item = prim.id_hash_full(name)
+    marrow.sim_set_item_fuel(s, item, marrow.FuelInfo {
+        burn_ticks: ticks, speed_mult: 1.0f32, remainder_hash: after, remainder_meta_id: 0u32,
+    })
+    marrow.sim_set_item_details_for(s, item, 0u32, marrow.sim_item_details_new(
+        64u32, 0u32, 0u32, 0u64, 0u32, name, "", [], [], "", "", [],
+    ))
+}
+
+pub fn test_queued(n: u64) -> Machine {
+    let m = machine(test_location(), 0u64)
+    m.loaded = true
+    m.fuel = plain(prim.id_hash_full("minecraft:coal"), n)
+    m.price = 20000u64
+    m
+}
+
+test "station is an orientable solid block with a matching creative item" {
+    let builder = content.ContentPackBuilder.new()
+    register_content(mut builder)
+    let raw = content.ContentPackBuilder.finish(move builder)
+    let key = prim.id_hash_full(STATION)
+    let .Some(block) = content.find_block(raw.view_of(), key) else { assert false; return }
+    assert block.state_bits == (content.STATE_ACTIVE | content.STATE_FACING)
+    assert (block.flags & content.BLK_TICKLESS) != 0u32
+    let .Some(item) = content.find_item(raw.view_of(), key) else { assert false; return }
+    assert item.category == content.ITEM_BLOCK_ITEM && item.max_stack == 64u16
+    assert item.tab_id != content.CREATIVE_TAB_UNASSIGNED
+}
+
+test "lazy work and menu pinning agree, idle has no wake, unloading excludes elapsed time" {
+    let s = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        let db = new_store()
+        let i = db.add(test_queued(2u64))
+        db.plan(i, true)
+        assert db.deadlines.deadline(i) == .Some(1u64)
+        db.tick(false)
+        assert db.now == 0u64 && db.machines[i].tank.stored == 0u64
+        db.tick(true)
+        assert db.deadlines.deadline(i) == .Some(64u64)
+        for _ in 0u64..5u64 { db.tick(true) }
+        assert db.machines[i].tank.stored == 625u64
+        db.detach(i)
+        assert db.machines[i].tank.stored == 3750u64 && db.deadlines.is_empty()
+        for _ in 0u64..1000u64 { db.tick(true) }
+        db.attach(i)
+        db.machines[i].viewers = 2u64
+        db.plan(i, false)
+        db.tick(true)
+        assert db.machines[i].tank.stored == 4375u64
+        db.machines[i].viewers -= 1u64
+        db.tick(true)
+        assert db.machines[i].tank.stored == 5000u64
+        db.machines[i].viewers -= 1u64
+        db.plan(i, false)
+        for _ in 0u64..56u64 { db.tick(true) }
+        assert db.machines[i].tank.stored == 40000u64 && db.deadlines.is_empty()
+        assert db.machines[i].fuel.count == 0u64 && db.machines[i].tank.prepaid == 0u64
+        db.detach(i)
+    }
+    marrow.sim_close(move s)
+}
+
+test "dense swap removal moves the surviving deadline and clears the chunk index" {
+    let db = new_store()
+    let first = db.add(test_queued(2u64))
+    let other = test_queued(1u64)
+    other.pos.x += 1i32
+    let p = other.pos
+    let last = db.add(move other)
+    db.plan(first, false)
+    db.plan(last, false)
+    db.forget(first)
+    assert db.positions.lookup(p) == .Some(0u64)
+    assert db.deadlines.deadline(0u64) == .Some(32u64)
+    assert db.deadlines.len() == 1u64
+    assert p.chunk().cx == -1i32 && test_location().chunk().cx == -2i32
+    db.forget(0u64)
+    assert db.deadlines.is_empty() && db.positions.len() == 0u64 && db.chunks.len() == 0u64
+}
+
+test "fuel is resolved through the host and a bucket stays available for removal" {
+    let s = marrow.sim_new()
+    let bucket = prim.id_hash_full("minecraft:bucket")
+    let lava = prim.id_hash_full("minecraft:lava_bucket")
+    test_fuel(s, "minecraft:lava_bucket", 20000i32, bucket)
+    provide { marrow.SimHost(s) } {
+        let cat = blank_catalog()
+        let m = machine(test_location(), 0u64)
+        m.loaded = true
+        let h = stack(lava, 0u32, 1u64)
+        assert offer(mut cat, 0i32, 1u32, h).is_none()
+        if offer(mut cat, 0i32, 0u32, h) is .Some(o) {
+            assert m.space(o) == 1u64
+            m.accept(move o, 1u64)
+            assert m.settle(1u64)
+            assert m.fuel.item == bucket && m.fuel.count == 1u64 && m.price == 0u64
+            assert m.tank.prepaid == 249375u64
+            m.remove(0u32, 1u64)
+            assert m.settle(400u64) && m.tank.stored == 250000u64 && m.remaining() == 0u64
+        } else { assert false }
+    }
+    marrow.sim_close(move s)
+}
+
+test "canonical energy changes without replacing unrelated components" {
+    let c = plain(prim.id_hash_full("buildinggadgets2:gadget_building"), 1u64)
+    let patch = component.ComponentPatch.new()
+    patch.set_key("example:sibling", [31u8, 72u8, 49u8])
+    patch.set_key(component.KEY_CUSTOM_NAME, "Meter")
+    let enchant = [component.EnchantmentEntry { id: .Named("minecraft:unbreaking"), level: 2i32 }]
+    let encoded = component.encode_enchantments_payload(enchant)
+    patch.set_key(component.KEY_ENCHANTMENTS, encoded.view_of())
+    let fe = component.encode_energy_i32(499999i32)
+    patch.set_key(component.KEY_ENERGY, fe.view_of())
+    c.patch = component.encode_patch(patch)
+    assert stored_energy(c) == .Some(499999u64)
+    assert charge_patch(mut c, 500000u64, 500000u64)
+    assert stored_energy(c) == .Some(500000u64)
+    if component.decode_patch(c.patch.view_of()) is .Some(out) {
+        for key in ["example:sibling", component.KEY_CUSTOM_NAME, component.KEY_ENCHANTMENTS] {
+            if patch.get_payload(key) is .Some(old) && out.get_payload(key) is .Some(next) {
+                assert old.len() == next.len()
+                for j in 0u64..old.len() { assert old[j] == next[j] }
+            } else { assert false }
+        }
+    } else { assert false }
+    assert !charge_patch(mut c, 500001u64, 500000u64)
+}
+
+test "save preserves partial burn and target, rejects corruption and never banks offline time" {
+    let s = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        let db = new_store()
+        let m = test_queued(3u64)
+        m.device = plain(prim.id_hash_full("buildinggadgets2:gadget_exchanging"), 1u64)
+        m.limit = 500000u64
+        let i = db.add(move m)
+        db.plan(i, true)
+        db.now = 11u64
+        assert checkpoint(mut db)
+        let raw = snapshot(db)
+        assert db.machines[i].energy == 6875u64
+        assert restore(raw.view_of()[0u64..raw.len() - 1u64]).is_none()
+        raw[raw.len() - 1u64] ^= 1u8
+        assert restore(raw.view_of()).is_none()
+        if load_store() is .Some(saved) {
+            assert saved.machines.len() == 1u64 && saved.machines[0u64].tank == db.machines[i].tank
+            assert same_kind(saved.machines[0u64].device, db.machines[i].device)
+            assert saved.machines[0u64].energy == 6875u64 && saved.machines[0u64].fuel.count == 2u64
+            saved.now = 1000000u64
+            assert !saved.settle(0u64)
+            saved.attach(0u64)
+            saved.tick(true)
+            assert saved.machines[0u64].energy == 7500u64
+            saved.detach(0u64)
+        } else { assert false }
+    }
+    marrow.sim_fail_save_reads(s, 0u16, 1u16)
+    provide { marrow.SimHost(s) } { assert load_store().is_none() }
+    marrow.sim_close(move s)
+}
+
+test "paged saves alternate banks and bound the optional preview without truncating the device" {
+    let s = marrow.sim_new()
+    let db = new_store()
+    let blob = Vec.filled<u8>(196608u64, 0x5Au8)
+    for i in 0i32..3i32 {
+        let m = test_queued(2u64)
+        m.pos.x = i
+        m.device = plain(prim.id_hash_full("example:battery"), 1u64)
+        m.limit = 25000u64
+        let patch = component.ComponentPatch.new()
+        patch.set_key("example:extra", blob.view_of())
+        let .Some(raw) = component.encode_patch_checked(patch) else { assert false; return }
+        m.device.patch = move raw
+        let _ = db.add(move m)
+    }
+    let preview = encode_display(fixture_viewer(1u32), db.machines[0u64])
+    assert preview.len() < MAX_FRAME
+    if decode_display(preview.view_of()) is .Some(v) {
+        assert v.device.count == 1u64 && v.device.patch.is_empty()
+    } else { assert false }
+    provide { marrow.SimHost(s) } {
+        db.changed()
+        assert checkpoint(mut db) && db.bank == 1u8
+        db.now = 1u64
+        assert db.settle(0u64)
+        assert checkpoint(mut db) && db.bank == 0u8
+        if load_store() is .Some(copy) {
+            assert copy.machines.len() == 3u64 && copy.bank == db.bank
+            assert copy.machines[0u64].energy == 625u64
+            assert same_kind(copy.machines[0u64].device, db.machines[0u64].device)
+        } else { assert false }
+    }
+    marrow.sim_fail_save_reads(s, 1u16, 1u16)
+    provide { marrow.SimHost(s) } { assert load_store().is_none() }
+    marrow.sim_close(move s)
+}
+
+test "a namespaced jetpack tracks live data pack overrides and refuses creative or removed tiers" {
+    let s = marrow.sim_new()
+    let path = "ironjetpacks:ironjetpacks/jetpacks/wood.json"
+    marrow.sim_push_data_resource(s, 0u8, path, "{\"name\":\"wood\",\"capacity\":20000}")
+    let pack = plain(prim.id_hash_full("ironjetpacks:jetpack"), 1u64)
+    let patch = component.ComponentPatch.new()
+    patch.set_key("ironjetpacks:jetpack_id", "ironjetpacks:wood")
+    patch.set_key("ironjetpacks:jetpack_hover", [1u8])
+    let .Some(raw) = component.encode_patch_checked(patch) else { assert false; return }
+    pack.patch = move raw
+    let cat = blank_catalog()
+    provide { marrow.SimHost(s) } {
+        assert capacity(mut cat, pack) == 20000u64
+        assert charge_patch(mut pack, 20000u64, 20000u64)
+        assert capacity(mut cat, pack) == 20000u64
+    }
+    marrow.sim_push_data_resource(s, 0u8, path, "{\"name\":\"wood\",\"capacity\":32100}")
+    marrow.sim_set_data_revision(s, 2u64)
+    provide { marrow.SimHost(s) } { assert capacity(mut cat, pack) == 32100u64 }
+    marrow.sim_push_data_resource(s, 0u8, path, "{\"name\":\"wood\",\"capacity\":99999,\"creative\":true}")
+    marrow.sim_set_data_revision(s, 3u64)
+    provide { marrow.SimHost(s) } { assert capacity(mut cat, pack) == 0u64 }
+    let _ = marrow.sim_clear_data_resource(s, 0u8, path)
+    marrow.sim_set_data_revision(s, 4u64)
+    provide { marrow.SimHost(s) } { assert capacity(mut cat, pack) == 0u64 }
+    marrow.sim_close(move s)
+}
+
+test "a third-party ItemDef can advertise energy capacity without a preset charge" {
+    let s = marrow.sim_new()
+    let b = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let base = content.ContentPackBuilder.finish(move b)
+    let .Some(def) = content.find_item(base.view_of(), prim.id_hash_full(STATION)) else { assert false; return }
+    def.category = content.ITEM_PLAIN
+    def.id_hash = 0u64
+    def.max_stack = 1u16
+    def.energy_cap = 6321u64
+    let pack = content.ContentPackBuilder.new()
+    pack.add_item("example", "receiver", def)
+    marrow.sim_set_clot_section(s, 10u8, content.ContentPackBuilder.finish(move pack))
+    provide { marrow.SimHost(s) } {
+        let cat = catalog()
+        let device = stack(prim.id_hash_full("example:receiver"), 0u32, 1u64)
+        let .Some(o) = offer(mut cat, 0i32, 1u32, device) else { assert false; return }
+        assert o.limit == 6321u64 && o.energy == 0u64
+        let m = test_queued(1u64)
+        m.accept(move o, 1u64)
+        assert m.settle(32u64)
+        assert m.tank.stored == 13679u64 && m.energy == 6321u64
+        assert stored_energy(m.device) == .Some(6321u64)
+    }
+    marrow.sim_close(move s)
+}
+
+test "a stack without room for the energy keys stays in its owner's inventory" {
+    let s = marrow.sim_new()
+    let cat = blank_catalog()
+    let c = plain(prim.id_hash_full("mininggadgets:mininggadget"), 1u64)
+    let p = component.ComponentPatch.new()
+    for k in 0u32..(component.MAX_PATCH_ENTRIES - 2u32) {
+        p.set_key("example:value_${k}", [10u8, 18u8])
+    }
+    c.patch = component.encode_patch(p)
+    assert fits_charge(c, MINING_BASE)
+    p.set_key("example:last", [77u8])
+    c.patch = component.encode_patch(p)
+    assert !fits_charge(c, MINING_BASE)
+    provide { marrow.SimHost(s) } {
+        let .Some(h) = live_stack(c) else { assert false; return }
+        assert offer(mut cat, 0i32, 1u32, h).is_none()
+        let .Some(after) = capture(h) else { assert false; return }
+        assert same_kind(c, after)
+    }
+    let heavy = component.ComponentPatch.new()
+    let blob = Vec.filled<u8>(component.MAX_PATCH_BYTES - 48u64, 42u8)
+    heavy.set_key("example:packed", blob.view_of())
+    let .Some(raw) = component.encode_patch_checked(heavy) else { assert false; return }
+    c.patch = move raw
+    assert !fits_charge(c, MINING_BASE)
+    assert !charge_patch(mut c, 625u64, MINING_BASE)
+    assert stored_energy(c) == .Some(0u64)
+    marrow.sim_close(move s)
+}

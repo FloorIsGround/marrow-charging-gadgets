@@ -1,0 +1,213 @@
+namespace charginggadgets
+
+// Positions are integer GUI units. Resolve the furnace sprite from the
+// active resource pack. No texture from the original screen is bundled.
+@derive(Copy)
+pub struct Panel {
+    pub x: f32
+    pub y: f32
+}
+
+pub fn origin(w: f32, h: f32) -> Panel {
+    Panel { x: kit_vanilla.snap_px((w - 176.0f32) * 0.5f32), y: kit_vanilla.snap_px((h - 166.0f32) * 0.5f32) }
+}
+
+pub fn Panel.rect(p: Panel, x: u32, y: u32, w: u32, h: u32) -> marrow.Rect {
+    marrow.rect(p.x + x.to_f32(), p.y + y.to_f32(), w.to_f32(), h.to_f32())
+}
+
+priv fn surface(r: marrow.Rect, start: u32, end: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(r, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT, rgba0: start, rgba1: end, radius_px: 0u8, border_half_px: 0u8,
+        uv: (0u16, 0u16, 0u16, 0u16), aux: (0u8, 0u8, 0u8, 0u8), flags: 0u8,
+    })
+}
+
+priv fn Panel.fill(p: Panel, rgb: u32, x: u32, y: u32, w: u32, h: u32) needs { marrow.Ui } {
+    surface(p.rect(x, y, w, h), (rgb << 8u32) | 0xFFu32, 0u32)
+}
+
+priv fn Panel.frame(p: Panel) needs { marrow.Ui } {
+    let r = p.rect(0u32, 0u32, 176u32, 166u32)
+    let black = 0u32
+    let stone = 0xC6C6C6u32
+    let light = 0xFFFFFFu32
+    let dark = 0x555555u32
+    for i in 0u32..3u32 {
+        p.fill(black, 2u32 - i, i, 171u32 + i * 2u32, 1u32)
+        p.fill(black, 3u32 - i, 165u32 - i, 171u32 + i * 2u32, 1u32)
+    }
+    p.fill(black, 0u32, 3u32, 176u32, 160u32)
+    p.fill(stone, 3u32, 3u32, 170u32, 160u32)
+    p.fill(light, 2u32, 1u32, 171u32, 2u32)
+    p.fill(light, 1u32, 2u32, 2u32, 161u32)
+    p.fill(light, 3u32, 3u32, 1u32, 1u32)
+    p.fill(dark, 3u32, 163u32, 171u32, 2u32)
+    p.fill(dark, 173u32, 3u32, 2u32, 161u32)
+    p.fill(dark, 172u32, 162u32, 1u32, 1u32)
+    p.fill(stone, 173u32, 2u32, 1u32, 1u32)
+    p.fill(stone, 2u32, 163u32, 1u32, 1u32)
+    marrow.Ui.r#region("station.bounds", r, true)
+    let _ = marrow.Ui.sense_ex("station", .Panel, "", 0.0f32, false, true, r)
+}
+
+pub fn fill_height(fe: u64) -> u32 {
+    kit_vanilla.gauge_fill_height(fe.to_f32() / CAPACITY.to_f32(), 70.0f32).to_u32()
+}
+
+priv fn triplet(value: u64) -> str {
+    if value < 10u64 { return "00${value}" }
+    if value < 100u64 { return "0${value}" }
+    "${value}"
+}
+
+pub fn energy_text(fe: u64) -> str {
+    if fe < 1000u64 { return "${fe}" }
+    let low = triplet(fe % 1000u64)
+    let high = fe / 1000u64
+    if high < 1000u64 { return "${high},${low}" }
+    "${high / 1000u64},${triplet(high % 1000u64)},${low}"
+}
+
+pub fn burn_time(prepaid: u64) -> str {
+    if prepaid == 0u64 { return "No fuel burning" }
+    let ticks = (prepaid + PRODUCTION - 1u64) / PRODUCTION
+    let whole = ticks / 20u64
+    let hundredths = (ticks % 20u64) * 5u64
+    if hundredths < 10u64 { return "Burn time left ${whole}.0${hundredths}s" }
+    "Burn time left ${whole}.${hundredths}s"
+}
+
+// Draw three staggered trails of heat above the remaining flame.
+priv fn Panel.flame(p: Panel, ratio: f32) needs { marrow.Ui } {
+    let h = kit_vanilla.gauge_fill_height(ratio, 14.0f32).to_u32()
+    let top = 14u32 - h
+    for k in 0u32..3u32 {
+        let begin = if k == 0u32 { 4u32 } else if k == 1u32 { 1u32 } else { 3u32 }
+        for y in begin..top {
+            let wobble = (y + k) % 6u32
+            let dx = if wobble < 3u32 { 1u32 } else { 0u32 }
+            let width = if y == begin { 1u32 } else { 2u32 }
+            p.fill(0x8B8B8Bu32, 66u32 + k * 4u32 + dx, 25u32 + y, width, 1u32)
+        }
+    }
+    if h > 0u32 {
+        let src = marrow.rect(0.0f32, top.to_f32(), 14.0f32, h.to_f32())
+        let dst = p.rect(65u32, 25u32 + top, 14u32, h)
+        let key = std.hash.xxh64("minecraft:textures/gui/sprites/container/furnace/lit_progress.png", 0u64)
+        if !marrow.Ui.sprite(key, src, dst, 0xFFFFFFFFu32) {
+            marrow.Ui.tiled_sprite(theme.SPR_FLAME_FILL, p.rect(65u32, 25u32, 14u32, 14u32), h.to_f32(), true, top.to_f32(), 0xFFFFFFFFu32)
+        }
+    }
+    let _ = marrow.Ui.sense_ex("station.burn", .Plot, "Burn", ratio, false, false, p.rect(65u32, 25u32, 14u32, 14u32))
+}
+
+priv fn Panel.gauge(p: Panel, tank: Tank, tooltip: bool) needs { marrow.Ui } {
+    let r = p.rect(7u32, 7u32, 18u32, 72u32)
+    p.fill(0x474444u32, 7u32, 7u32, 18u32, 72u32)
+    p.fill(0xFFFFFFu32, 8u32, 8u32, 17u32, 71u32)
+    p.fill(0x8F8F8Fu32, 24u32, 7u32, 1u32, 1u32)
+    p.fill(0x8F8F8Fu32, 7u32, 78u32, 1u32, 1u32)
+    p.fill(0x2E2B2Bu32, 8u32, 8u32, 16u32, 70u32)
+    let h = fill_height(tank.stored)
+    if h != 0u32 {
+        p.fill(0xD8201Cu32, 8u32, 78u32 - h, 16u32, h)
+        p.fill(0xED3930u32, 13u32, 78u32 - h, 6u32, h)
+        for row in 0u32..(h / 3u32) {
+            p.fill(0xAF1A15u32, 8u32, 75u32 - row * 3u32, 16u32, 1u32)
+        }
+    }
+    let burn = if tank.original == 0u64 { 0.0f32 } else { tank.prepaid.to_f32() / tank.original.to_f32() }
+    p.flame(burn)
+    let info = "Energy ${tank.stored}/${CAPACITY} FE"
+    let _ = marrow.Ui.sense_ex("station.energy", .Plot, info, tank.stored.to_f32() / CAPACITY.to_f32(), false, true, r)
+    if tooltip && marrow.Ui.hit_test(r) {
+        let label = "${energy_text(tank.stored)} / ${energy_text(CAPACITY)} FE"
+        kit_vanilla.mc_tooltip_sdk("station.energy.tip", label, [burn_time(tank.prepaid)])
+    } else if tooltip && marrow.Ui.hit_test(p.rect(65u32, 25u32, 14u32, 14u32)) {
+        kit_vanilla.mc_tooltip_sdk("station.burn.tip", burn_time(tank.prepaid), [])
+    }
+}
+
+pub fn Panel.slot(p: Panel, index: u64) -> marrow.Rect {
+    if index == 0u64 { return p.rect(64u32, 42u32, 18u32, 18u32) }
+    if index == 1u64 { return p.rect(118u32, 42u32, 18u32, 18u32) }
+    let k = index.to_u32() - 2u32
+    let y = if k >= 27u32 { 141u32 } else { 83u32 + (k / 9u32) * 18u32 }
+    p.rect(7u32 + k % 9u32 * 18u32, y, 18u32, 18u32)
+}
+
+priv fn Panel.battery(p: Panel) needs { marrow.Ui } {
+    let gray = 0xA3A7A7u32
+    p.fill(gray, 125u32, 45u32, 4u32, 1u32)
+    p.fill(gray, 123u32, 46u32, 8u32, 11u32)
+    p.fill(0x8B8B8Bu32, 124u32, 47u32, 6u32, 9u32)
+    p.fill(0x94AB99u32, 125u32, 53u32, 4u32, 2u32)
+}
+
+priv fn preview_stack(c: Cargo) -> marrow.StackHandle needs { marrow.Ui } {
+    let meta = if c.patch.is_empty() { 0u32 } else { marrow.Ui.component_intern_client(c.patch.view_of()) }
+    stack(c.item, if meta == marrow.META_ID_INVALID { 0u32 } else { meta }, c.count)
+}
+
+priv fn icon(h: marrow.StackHandle) -> marrow.ItemView {
+    let view = marrow.item_view_empty()
+    if !marrow.stack_handle_is_empty(h) {
+        view.key = marrow.stack_handle_icon_key(h)
+        view.count = h.amount.to_u32()
+    }
+    view
+}
+
+pub fn draw(mut c: Client) needs { marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Net } {
+    let (w, h) = marrow.Ui.viewport()
+    let p = origin(w, h)
+    let th = kit_vanilla.VanillaTheme.light()
+    surface(marrow.rect(0.0f32, 0.0f32, w, h), 0x101010C0u32, 0x101010D0u32)
+    p.frame()
+    // The runtime draws the carried item above the menu. Read the same
+    // synchronized slot as that renderer, including when time is frozen.
+    let carried = icon(marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, marrow.PLAYER_INV_SLOT_CARRIED))
+    marrow.Ui.set_screen_menu_meta(0u32, carried)
+    p.gauge(c.screen.tank, carried.count == 0u32)
+    let hovered = marrow.stack_handle_empty()
+    for i in 0u64..OFFHAND {
+        let r = p.slot(i)
+        let item = if i == 0u64 {
+            preview_stack(c.screen.fuel)
+        } else if i == 1u64 {
+            preview_stack(c.screen.device)
+        } else {
+            marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, inventory_index(i))
+        }
+        let flags = if i >= 2u64 { marrow.SLOT_FLAG_PLAYER_INV } else { 0u8 }
+        if i == 1u64 && marrow.stack_handle_is_empty(item) {
+            marrow.Ui.nine_slice(theme.SPR_SLOT_LIGHT, r, 1.0f32, false, 0xFFFFFFFFu32)
+            p.battery()
+            flags |= marrow.SLOT_FLAG_NO_FRAME
+        }
+        let action = kit_vanilla.mc_slot_sdk(th, "station.slot.${i}", icon(item), flags, r)
+        if action != .None { c.submit(i, action) }
+        if marrow.Ui.hit_test(r) { hovered = item }
+    }
+    let (x, y) = marrow.Input.mouse_pos()
+    if !marrow.Ui.hit_test(p.rect(0u32, 0u32, 176u32, 166u32)) {
+        // A fresh press outside discards one item (right) or the stack
+        // (left). Releasing an unfinished drag does neither. The server
+        // consults its own cursor and ignores an empty one.
+        let edge = marrow.Ui.sense("station.outside", .Panel, "", marrow.rect(0.0f32, 0.0f32, w, h))
+        if edge.clicked || edge.right_clicked {
+            let action: marrow.SlotAction = if edge.right_clicked { .PlaceOne } else { .PlaceAll }
+            c.submit(OUTSIDE.to_u64(), action)
+        }
+    } else if carried.count == 0u32 && !marrow.stack_handle_is_empty(hovered) {
+        let _ = marrow.Ui.tooltip_show_item(hovered.key.bits, hovered.aux_val.to_u32(), hovered.amount.to_u32(), x.to_i32(), y.to_i32())
+    }
+}
+
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Net } {
+    if marrow.Ui.gui_screen_id() != SCREEN.to_u32() { return }
+    let .Some(lease) = marrow.state_claim_client<Client>(new_client) else { return }
+    draw(mut lease.value)
+    marrow.state_release(move lease)
+}

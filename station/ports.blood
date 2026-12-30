@@ -1,0 +1,117 @@
+namespace charginggadgets
+
+/// One direction-independent item port and a receive-only FE port. Both
+/// always consult the same state as the menu, including simulation probes.
+pub fn register_ports(p: Location) needs { marrow.WorldWrite } {
+    for domain in [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_ENERGY] {
+        let item = domain == marrow.PORT_DOMAIN_ITEM
+        let access = if item { marrow.PORT_ACCESS_BOTH } else { marrow.PORT_ACCESS_INSERT }
+        let cap = if item { 100i64 } else { CAPACITY.to_i64() }
+        if marrow.WorldWrite.port_register(p.dim, p.x, p.y, p.z, prim.FACE_NONE, domain, access, cap) {
+            let _ = marrow.WorldWrite.port_set_flags(p.dim, p.x, p.y, p.z, prim.FACE_NONE, domain, marrow.PORT_FLAG_DYNAMIC)
+        }
+    }
+}
+
+pub fn unregister_ports(p: Location) needs { marrow.WorldWrite } {
+    for domain in [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_ENERGY] {
+        let _ = marrow.WorldWrite.port_unregister(p.dim, p.x, p.y, p.z, prim.FACE_NONE, domain)
+    }
+}
+
+priv fn port_query(m: Machine, req: marrow.PortIoRequest) needs { marrow.WorldWrite } {
+    let views = [marrow.port_slot_view_empty(); 2]
+    let count = if req.domain == marrow.PORT_DOMAIN_ITEM { 2u32 } else { 1u32 }
+    let n = 0u64
+    for index in 0u32..count {
+        if index < req.slot_start || n.to_i64() >= req.amount { continue }
+        if req.domain == marrow.PORT_DOMAIN_ENERGY {
+            views[n] = marrow.PortSlotView {
+                resource_hash: marrow.PORT_ENERGY_RESOURCE_HASH, amount: m.tank.stored.to_i64(),
+                capacity: CAPACITY.to_i64(), meta_id: 0u32, flags: marrow.PORT_FLAG_DYNAMIC,
+            }
+        } else {
+            let h = m.handle(index) ?? marrow.stack_handle_empty()
+            views[n] = marrow.PortSlotView {
+                resource_hash: h.key.bits, amount: h.amount, meta_id: h.aux_val.to_u32(),
+                capacity: if index == 0u32 { m.fuel_limit.to_i64() } else { 1i64 },
+                flags: marrow.PORT_FLAG_DYNAMIC | marrow.PORT_FLAG_FILTERED,
+            }
+        }
+        n += 1u64
+    }
+    let _ = marrow.port_io_reply_slots(count, views[0u64..n])
+}
+
+priv fn reply(n: u64, simulate: bool) -> bool needs { marrow.WorldWrite } {
+    marrow.port_io_reply_amount(n.to_i64()) && !simulate && n > 0u64
+}
+
+priv fn port_move(mut db: Store, i: u64, q: marrow.PortIoRequest) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if q.amount <= 0i64 || q.resource_hash == 0u64 { return reply(0u64, true) }
+    let wanted = q.amount.to_u64()
+    if q.domain == marrow.PORT_DOMAIN_ENERGY {
+        if q.op != marrow.PORT_IO_OP_INSERT || q.resource_hash != marrow.PORT_ENERGY_RESOURCE_HASH
+            || q.meta_id != 0u32 || (q.slot_start != 0u32 && q.slot_start != marrow.PORT_IO_SLOT_ANY) {
+            return reply(0u64, true)
+        }
+        let n = std.num.min(wanted, CAPACITY - db.machines[i].tank.stored)
+        if !reply(n, q.simulate) { return false }
+        db.machines[i].tank.stored += n
+        db.machines[i].touch()
+        return true
+    }
+    if q.op == marrow.PORT_IO_OP_INSERT {
+        let s = stack(q.resource_hash, q.meta_id, 1u64)
+        let .Some(o) = offer(mut db.devices, q.dim, q.slot_start, s) else { return reply(0u64, true) }
+        let n = std.num.min(wanted, db.machines[i].space(o))
+        if !reply(n, q.simulate) { return false }
+        db.machines[i].accept(move o, n)
+        return true
+    }
+    if q.op == marrow.PORT_IO_OP_EXTRACT {
+        for slot in 0u32..2u32 {
+            if q.slot_start != marrow.PORT_IO_SLOT_ANY && q.slot_start != slot { continue }
+            let .Some(h) = db.machines[i].handle(slot) else { continue }
+            if h.key.bits != q.resource_hash || h.aux_val.to_u32() != q.meta_id { continue }
+            let n = std.num.min(wanted, h.amount.to_u64())
+            if !reply(n, q.simulate) { return false }
+            db.machines[i].remove(slot, n)
+            return true
+        }
+    }
+    reply(0u64, true)
+}
+
+pub fn serve_port(mut db: Store, q: marrow.PortIoRequest)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let p = Location { dim: q.dim, x: q.x, y: q.y, z: q.z }
+    let .Some(i) = db.positions.lookup(p) else {
+        let _ = reply(0u64, true)
+        return
+    }
+    if db.blocked || !db.machines[i].loaded || (q.domain != marrow.PORT_DOMAIN_ITEM && q.domain != marrow.PORT_DOMAIN_ENERGY) {
+        let _ = reply(0u64, true)
+        return
+    }
+    let progressed = db.settle(i)
+    if q.op == marrow.PORT_IO_OP_QUERY {
+        port_query(db.machines[i], q)
+    } else if port_move(mut db, i, q) {
+        db.edited(i)
+        return
+    }
+    if progressed { refresh_light(mut db.machines[i]) }
+    db.plan(i, false)
+}
+
+pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(q) = marrow.WorldWrite.port_io_request() else { return }
+    let .Some(lease) = marrow.state_claim_server<Store>(new_store) else {
+        let _ = reply(0u64, true)
+        return
+    }
+    serve_port(mut lease.value, q)
+    marrow.state_release(move lease)
+}
