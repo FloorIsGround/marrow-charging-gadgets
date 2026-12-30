@@ -3,7 +3,7 @@
   "module": "station",
   "name": "Charging Gadgets",
   "id": "charginggadgets",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "side": "both",
   "install": "Install on both client and server",
   "sdk": "^0.3.25",
@@ -26,7 +26,7 @@
   "upstream": "https://www.curseforge.com/minecraft/mc-mods/charging-gadgets/files/7983152",
   "proof": "https://github.com/Direwolf20-MC/ChargingGadgets/blob/9e464f1c5fcdb5f02cb8b1020f0fa9c2f5b0e97a/LICENSE.md",
   "upstream_license": "MIT",
-  "source_commit": "d8c831cebe97323429fa6e759f44b6aeb5092e37",
+  "source_commit": "1c61c6f8a085f56e7861dc81d66c027529e3b2d8",
   "shots": [
     {
       "id": "running",

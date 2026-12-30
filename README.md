@@ -5,7 +5,7 @@ An unofficial, independently written port of [Direwolf20's Charging Gadgets](htt
 <!-- release-gallery -->
 ![The front of a Charging Station changes as the fuel starts burning.](docs/media/running.png)
 
-[Download 0.2.3](https://github.com/FloorIsGround/marrow-charging-gadgets/releases/tag/v0.2.3) · Install on both client and server · [Release checks](release/README.md)
+[Download 0.2.4](https://github.com/FloorIsGround/marrow-charging-gadgets/releases/tag/v0.2.4) · Install on both client and server · [Release checks](release/README.md)
 
 <details>
 <summary>More gameplay screenshots</summary>
