@@ -131,7 +131,7 @@ test "a world-clock reload settles once before the port, with freeze, step and a
     marrow.sim_close(move s)
 }
 
-test "provider replacement, lost clock, skew, rollback or wake failure cancel an interval without replay" {
+test "provider replacement, lost clock, skew, rollback or lost ping cancel an interval without replay" {
     for bad in 0u32..7u32 {
         let s = marrow.sim_new()
         let p = test_location()
@@ -145,16 +145,7 @@ test "provider replacement, lost clock, skew, rollback or wake failure cancel an
                 3u32 => present(s, 42u32, 61u64, 16u64, 1016u64, 20u64, false),
                 4u32 => clock_at(s, 18u64),
                 5u32 => marrow.sim_register_service_reply(s, marrow.service_hash("pulse.sim.v1"), 6u16, []),
-                _ => {
-                    // A pending wake that the host fails to deliver.
-                    let peer = test_queued(1u64)
-                    peer.pos.y += 1i32
-                    peer.last = db.now
-                    let j = db.add(move peer)
-                    db.plan(j, false)
-                    for _ in 0u64..32u64 { db.tick(true) }
-                    assert !db.deadlines.hosted
-                },
+                _ => marrow.sim_register_service_reply(s, marrow.service_hash("pulse.sim.v1"), 1u16, []),
             }
             owner_block(s, p, STATION)
             db.chunk_event(p.chunk(), true)

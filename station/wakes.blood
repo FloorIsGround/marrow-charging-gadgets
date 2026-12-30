@@ -1,164 +1,47 @@
 namespace charginggadgets
 
-// Each simulation step does at most 64 submissions and 64 drains. A larger
-// burst is served by the local scheduler in that very step.
-priv const WAKE_BATCH: u64 = 128u64
-priv const WAKE_LIMIT: u64 = 64u64 * WAKE_BATCH
-
-/// In hosted mode only the service groups unobserved machine IDs by time.
-/// Retain individual local deadlines for validation, plus the number due at
-/// each step. An open menu or an immediate inventory wake always stays local.
+/// Active loaded stations always run on the local in-memory `Schedule` (zero
+/// per-tick `service_bus` IPC). Optional Pulse (`pulse.sim.v1`) is probed once
+/// on the first running server tick so `Dormancy` can certify unloaded intervals
+/// via boundary-only `OP_WORLD_CLOCK` (`op6`) calls.
 pub struct Alarms {
     pub checked: bool
     pub hosted: bool
-    priv received: bool
     pub clock: u64
     pub local: Schedule
-    priv armed: Map<u64, u64>
-    priv counts: Map<u64, u64>
-    priv changes: Vec<WakeUpdate>
-    priv offsets: Map<u64, u64>
 }
 
 pub fn Alarms.new() -> Alarms {
     Alarms {
-        checked: false, hosted: false, received: false, clock: 0u64, local: Schedule.new(),
-        armed: Map.new<u64, u64>(), counts: Map.new<u64, u64>(),
-        changes: [], offsets: Map.new<u64, u64>(),
+        checked: false, hosted: false, clock: 0u64, local: Schedule.new(),
     }
 }
 
 pub fn Alarms.len(a: Alarms) -> u64 {
-    a.local.len() + a.armed.len()
+    a.local.len()
 }
 
 pub fn Alarms.is_empty(a: Alarms) -> bool {
-    a.len() == 0u64
+    a.local.is_empty()
 }
 
 pub fn Alarms.pending(a: Alarms, id: u64) -> bool {
-    a.local.pending(id) || a.armed.contains(id)
+    a.local.pending(id)
 }
 
 pub fn Alarms.deadline(a: Alarms, id: u64) -> Option<u64> {
-    if a.armed.lookup(id) is .Some(t) { return .Some(t) }
     a.local.deadline(id)
 }
 
-// Map zero-based dense indices to nonzero provider IDs. Coalesce a sequence
-// of edits, including swap removal, into the final state for each ID.
-priv fn Alarms.queue(mut a: Alarms, id: u64, c: Chunk, when: u64, cancel: bool) {
-    let change = WakeUpdate { node: id + 1u64, dim: c.dim, cx: c.cx, cz: c.cz, due: when, cancel }
-    if a.offsets.lookup(id) is .Some(index) {
-        a.changes[index] = change
-    } else {
-        let _ = a.offsets.insert(id, a.changes.len())
-        a.changes.push(change)
-    }
-}
-
-priv fn Alarms.disarm(mut a: Alarms, id: u64) -> bool {
-    let .Some(t) = a.armed.remove(id) else { return false }
-    let n = a.counts.remove(t) ?? 0u64
-    if n > 1u64 { let _ = a.counts.insert(t, n - 1u64) }
-    true
-}
-
 pub fn Alarms.cancel(mut a: Alarms, id: u64) {
-    if a.hosted && a.disarm(id) {
-        a.queue(id, Chunk { dim: 0i32, cx: 0i32, cz: 0i32 }, 0u64, true)
-    } else {
-        a.local.cancel(id)
-    }
+    a.local.cancel(id)
 }
 
-pub fn Alarms.set(mut a: Alarms, id: u64, when: u64, c: Chunk, remote: bool) {
-    if !a.hosted || !remote {
-        if a.hosted && a.armed.contains(id) { a.cancel(id) }
-        a.local.set(id, when)
-        return
-    }
-    if a.armed.lookup(id) is .Some(t) {
-        if t == when { return }
-        let _ = a.disarm(id)
-    } else {
-        a.local.cancel(id)
-    }
-    let n = a.counts.lookup(when) ?? 0u64
-    let _ = a.counts.insert(when, n + 1u64)
-    let _ = a.armed.insert(id, when)
-    a.queue(id, c, when, false)
+pub fn Alarms.set(mut a: Alarms, id: u64, when: u64, _c: Chunk, _remote: bool) {
+    a.local.set(id, when)
 }
 
-// Translate clocks only at submission. The two server hooks can have distinct
-// epochs. Neither the host's timestamp nor its elapsed field advances gameplay.
-priv fn Alarms.flush(mut a: Alarms, now: u64) -> bool needs { marrow.Core } {
-    if a.changes.is_empty() { return true }
-    if a.changes.len() > WAKE_LIMIT { return false }
-    for i in 0u64..a.changes.len() {
-        if a.changes[i].cancel { continue }
-        let t = a.changes[i].due
-        if t < now || t - now >= NEVER - a.clock { return false }
-        a.changes[i].due = a.clock + (t - now)
-    }
-    let start = 0u64
-    while start < a.changes.len() {
-        let end = std.num.min(start + WAKE_BATCH, a.changes.len())
-        if !wake_submit(a.changes.view_of()[start..end]) { return false }
-        start = end
-    }
-    a.changes.truncate(0u64)
-    a.offsets = Map.new<u64, u64>()
-    true
-}
-
-priv fn Alarms.collect(mut a: Alarms, now: u64, machines: [Machine], mut ready: Vec<u64>) -> bool
-    needs { marrow.Core } {
-    let .Some(expected) = a.counts.lookup(now) else { return true }
-    if expected > WAKE_LIMIT { return false }
-    let pending = expected
-    let ids = [0u64; 128]
-    while pending > 0u64 {
-        let n = std.num.min(WAKE_BATCH, pending)
-        let .Some(reply) = wake_drain(mut ids[0u64..n]) else { return false }
-        if reply.tick != a.clock || reply.count != n { return false }
-        for j in 0u64..n {
-            if ids[j] == 0u64 || ids[j] > machines.len() { return false }
-            let i = ids[j] - 1u64
-            if !machines[i].loaded || machines[i].viewers > 0u64 { return false }
-            let .Some(t) = a.armed.lookup(i) else { return false }
-            if t != now { return false }
-            // A repeat, including one across a batch boundary, cannot pass.
-            let _ = a.armed.remove(i)
-            ready.push(i)
-        }
-        pending -= n
-    }
-    let _ = a.counts.remove(now)
-    if !a.received {
-        a.received = true
-        marrow.Core.log(.Info, "Charging Gadgets received first hosted wake")
-    }
-    true
-}
-
-// Recover only outstanding IDs. A valid prefix of a partial drain is already
-// in ready, so no work can be repeated. No reconnect until the next world.
-priv fn Alarms.recover(mut a: Alarms, now: u64, mut ready: Vec<u64>) needs { marrow.Core } {
-    a.hosted = false
-    let keys = a.armed.keys()
-    for id in keys {
-        let .Some(t) = a.armed.lookup(id) else { continue }
-        if t <= now { ready.push(id) } else { a.local.set(id, t) }
-    }
-    a.armed = Map.new<u64, u64>()
-    a.counts = Map.new<u64, u64>()
-    a.changes = []
-    a.offsets = Map.new<u64, u64>()
-    marrow.Core.log(.Warn, "Charging Gadgets scheduler failover=standalone")
-}
-
-pub fn Alarms.take(mut a: Alarms, now: u64, machines: [Machine]) -> Vec<u64> needs { marrow.Core } {
+pub fn Alarms.take(mut a: Alarms, now: u64, _machines: [Machine]) -> Vec<u64> needs { marrow.Core } {
     let ready = a.local.take(now)
     if !a.checked {
         a.checked = true
@@ -171,9 +54,6 @@ pub fn Alarms.take(mut a: Alarms, now: u64, machines: [Machine]) -> Vec<u64> nee
         }
     } else if a.hosted && a.clock < NEVER {
         a.clock += 1u64
-    }
-    if a.hosted && (a.clock == NEVER || !a.flush(now) || !a.collect(now, machines, mut ready)) {
-        a.recover(now, mut ready)
     }
     move ready
 }

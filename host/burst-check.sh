@@ -14,7 +14,6 @@ mode=standalone
 if (( $# == 3 )); then
     args+=(--with-host "$3")
     mode=pulse
-    checks+=(--expect-log 'Charging Gadgets received first hosted wake')
 fi
 python3 "$root/host/tests/stage.py" "$tmp/mods" --fixture burst "${args[@]}"
 marrow check "$tmp/mods" --strict-wiring --check-textures

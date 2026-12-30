@@ -43,5 +43,5 @@ probe removed minecraft:stone
 marrow-fleet run --marrow-runtime "${MARROW_FLEET_RUNTIME:-0.3.25}" --hosts "$1" --kind server \
     --mod "$tmp/layers" --level-type default --level-seed 1494613 --out-dir "$2" \
     --timeout 300 --cmd-delay 1.2 --post-cmd-wait 2 "${cmd[@]}" "${expect[@]}" \
-    --expect-log 'Charging Gadgets 0.2.2 initialized' --expect-log 'Charging Gadgets scheduler=standalone' \
+    --expect-log 'Charging Gadgets 0.2.3 initialized' --expect-log 'Charging Gadgets scheduler=standalone' \
     --forbid-log 're:(?i)(quarantined mod|HOOK_REENTRY_SKIPPED|sandbox violation|charging station save (failed|unreadable)|failed to parse|error loading|unhandled exception|/ERROR\])'

@@ -161,7 +161,7 @@ for sender in (True, False):
                 "name": name,
                 "steps": steps,
                 "expect_shots": ["shared.png", "removed.png"],
-                "expect_logs": ["Charging Gadgets 0.2.2 initialized"],
+                "expect_logs": ["Charging Gadgets 0.2.3 initialized"],
                 "forbid_logs": [
                     "HOOK_REENTRY_SKIPPED",
                     "CMD_EXEC_FAIL",
