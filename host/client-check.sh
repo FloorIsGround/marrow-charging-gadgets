@@ -25,7 +25,7 @@ if [[ -f "$source" && $source == *.clot ]]; then
 fi
 gen=$test_name
 params=()
-checks=(--expect-log 'Charging Gadgets 0.2.1 initialized')
+checks=(--expect-log 'Charging Gadgets 0.2.2 initialized')
 expect=standalone
 wake=0
 fail=0
@@ -34,7 +34,7 @@ case "$test_name" in
         gen=deadlines
         shots=(deadline)
         if [[ $test_name != standalone ]]; then
-            expect=marrow-sim-host
+            expect=pulse
             if [[ $test_name == hosted ]]; then
                 wake=1
             else
@@ -43,7 +43,7 @@ case "$test_name" in
             fi
         fi ;;
     ports)
-        expect=marrow-sim-host
+        expect=pulse
         wake=1
         shots=(one_fe after_port)
         checks+=(--expect-log 'Station port fixture passed' --forbid-log 'Station port fixture failed') ;;
@@ -52,13 +52,13 @@ case "$test_name" in
         shots=(before_release away after_reload)
         mode=resident
         if [[ $test_name == unload-v2 ]]; then
-            expect=marrow-sim-host
+            expect=pulse
             mode=progress
             checks+=(--expect-log 'Charging Gadgets unloaded=world-clock' --expect-log 'Charging Gadgets settled first unloaded interval')
         fi
         checks+=(--expect-log CG_LOADED_INITIAL --expect-log CG_UNLOADED --expect-log "CG_RELOADED exact=120 mode=$mode " --forbid-log CG_WRONG) ;;
     installed)
-        expect=marrow-sim-host
+        expect=pulse
         wake=1
         shots=(installed_1 installed_2 installed_3 occupied_1 occupied_2 occupied_3 charged_1 charged_2 charged_3)
         checks+=(--expect-log CG_CELLS_INSTALLED --expect-log CG_CELLS_VERIFIED --forbid-log CG_CELL_REJECT)
@@ -78,7 +78,7 @@ case "$test_name" in
         gen=reload
         shots=(presave restored reopened)
         if [[ $test_name == reload-v2 ]]; then
-            expect=marrow-sim-host
+            expect=pulse
             wake=1
             checks+=(--expect-log 'Charging Gadgets unloaded=world-clock')
         fi ;;

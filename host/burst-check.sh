@@ -13,7 +13,7 @@ checks=()
 mode=standalone
 if (( $# == 3 )); then
     args+=(--with-host "$3")
-    mode=marrow-sim-host
+    mode=pulse
     checks+=(--expect-log 'Charging Gadgets received first hosted wake')
 fi
 python3 "$root/host/tests/stage.py" "$tmp/mods" --fixture burst "${args[@]}"

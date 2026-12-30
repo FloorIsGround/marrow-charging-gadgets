@@ -12,7 +12,7 @@ args=()
 mode=standalone
 if (( $# >= 3 )); then
     args+=(--with-host "$3")
-    mode=marrow-sim-host
+    mode=pulse
 fi
 expected=resident
 checks=(--forbid-log 'Charging Gadgets unloaded=paused' --forbid-log 'Charging Gadgets ignored unmatched')

@@ -25,7 +25,7 @@ test "local alarms re-arm and cancel from the middle of a shared deadline" {
 }
 
 priv fn service_id() -> u64 {
-    marrow.service_hash("blood_marrow.sim_sched_host.v1")
+    marrow.service_hash("pulse.sim.v1")
 }
 
 priv fn enable_service(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, tick: u64) {

@@ -15,7 +15,7 @@ if [[ $mode == upgrade && ! -f "$baseline/marrow.blood" ]] || [[ $mode != upgrad
     echo "Supply the previous station package only for the upgrade check." >&2
     exit 2
 fi
-checks=(--restart-expect-log 'Charging Gadgets 0.2.1 initialized')
+checks=(--restart-expect-log 'Charging Gadgets 0.2.2 initialized')
 finish=()
 before=(--with-host "$4")
 after=(--with-host "$4")
@@ -53,7 +53,7 @@ stage() {
     if (( $# == 0 )); then
         checks+=("--$phase-expect-log" 'Charging Gadgets scheduler=standalone' "--$phase-forbid-log" 'Charging Gadgets unloaded=world-clock')
     else
-        checks+=("--$phase-expect-log" 'Charging Gadgets scheduler=marrow-sim-host')
+        checks+=("--$phase-expect-log" 'Charging Gadgets scheduler=pulse')
         if [[ "$mode" == disabled ]]; then
             checks+=("--$phase-expect-log" 'Charging Gadgets unloaded=disabled')
         else
@@ -68,7 +68,7 @@ if [[ $mode == add || $mode == remove || $mode == upgrade ]]; then
     stage second restart "${after[@]}"
     second=(--restart-mod "$tmp/second")
 else
-    checks+=(--restart-expect-log 'Charging Gadgets scheduler=marrow-sim-host')
+    checks+=(--restart-expect-log 'Charging Gadgets scheduler=pulse')
     if [[ "$mode" == disabled ]]; then
         checks+=(--restart-expect-log 'Charging Gadgets unloaded=disabled')
     else

@@ -46,7 +46,7 @@ The [heightmap probe](../host/heightmap-check.sh) ran the unpacked code and asse
 
 ## Optional clock and two-process tests
 
-The self-contained **marrow-sim-host 0.2.0** used for these checks packs as a single 49,304-byte server package. The BLAKE3 reported by `marrow pack` is `183473ccd715cd53862f4a94e97fdd3c74d9cadc7c4720df0de1837a3d0a0ac9`. An earlier build with the same version number counted a step at shutdown without a tick-state sample. The station rejects that mismatched interval. The corrected host counts no step in this case.
+The optional **[Pulse](https://github.com/FloorIsGround/marrow-pulse) `0.1.0`** server package (`pulse-0.1.0.marrow`, `49,862` B, BLAKE3 `b518ead234069bdac817bbafb9bf5caf7060e43487756c8a0aa8c70d79e02be4`) provides `pulse.sim.v1` / `pulse.sim.v2` (and backwards-compatible `blood_marrow.sim_sched_host.v1` / `.v2` aliases) for unloaded clock settlement and hosted wake scheduling. Earlier verification also tested the predecessor `marrow-sim-host 0.2.0` (`49,304` B, BLAKE3 `183473ccd715cd53862f4a94e97fdd3c74d9cadc7c4720df0de1837a3d0a0ac9`). An earlier build with that version number counted a step at shutdown without a tick-state sample; the station rejects that mismatched interval, and Pulse `0.1.0` counts no step in this case.
 
 Set `CLOCK_HOST` and `MINING_GADGETS` to the respective source packages. The two-process test uses a separate [Mining Gadgets 0.1.0 package](https://github.com/FloorIsGround/marrow-mining-gadgets/tree/1cb3b76c34a77a113f5738dd4a58e2360501d21d/mod). Set `HOST` to an available Fleet host and `OUT` to a fresh scratch directory. The Fleet scripts select Marrow 0.3.25 by default. To test 0.3.26, use the matching local CLI, SDK and library and set `MARROW_FLEET_RUNTIME=0.3.26` in the environment.
 

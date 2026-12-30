@@ -13,7 +13,7 @@ args=()
 mode=standalone
 if (( $# == 4 )); then
     args+=(--with-host "$4")
-    mode=marrow-sim-host
+    mode=pulse
 fi
 python3 "$root/host/tests/stage.py" "$src" --fixture batteries "${args[@]}"
 cp -R "$3" "$src/mininggadgets"

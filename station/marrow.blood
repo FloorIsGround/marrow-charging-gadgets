@@ -1,7 +1,7 @@
 Mod {
     id: "charginggadgets"
     name: "Charging Gadgets (Unofficial Marrow Port)"
-    version: "0.2.1"
+    version: "0.2.2"
     side: .Both
     sdk: "^0.3.25"
     mc: ["26.4.1"]
@@ -20,5 +20,6 @@ Mod {
         .ChunkLoad, .ChunkUnload, .BlockPlace, .BlockBreakCommitted, .BlockInteract,
         .PortIo, .ServerTick, .PlayerLeave, .NetC2s, .NetS2c, .Hud2d, .ClientTick,
     ]
+    optional_deps: ["pulse"]
     deps: []
 }

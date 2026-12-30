@@ -61,14 +61,14 @@ For a larger pack, copy just [station](station) into the source mods folder befo
 
 The station works by itself. Its local scheduler wakes a loaded station only when there is work to do. It has no dependency on a simulated tick library or TPS governor.
 
-Installing the separate, self-contained **marrow-sim-host 0.2.0** on the server opts into two features. This is a single server package. Clients need only the station. The host can schedule long waits for loaded stations, and its durable world clock lets a closed station use its own fuel, buffer and device while the chunk is away. The station calculates the result once when the owning block loads, before exposing the inventory. It never keeps a chunk loaded, draws from neighbors or runs during a server shutdown. Frozen time adds nothing. A single `/tick step` counts once.
+Installing the optional server-only **[Pulse](https://github.com/FloorIsGround/marrow-pulse)** package (`pulse` `0.1.0+`) on the server opts into two features. This is a single server package. Clients need only the station. Pulse can schedule long waits for loaded stations, and its durable world clock lets a closed station use its own fuel, buffer and device while the chunk is away. The station calculates the result once when the owning block loads, before exposing the inventory. It never keeps a chunk loaded, draws from neighbors or runs during a server shutdown. Frozen time adds nothing. A single `/tick step` counts once.
 
 To use a compatible source export, place the provider beside the station before fusing the server pack. The [verification notes](docs/verification.md) identify the exact tested build. No provider code ships here.
 
 ```text
 mods/
   station/
-  marrow_sim_host/
+  pulse/
 ```
 
 ```sh
@@ -84,7 +84,7 @@ unloaded_progress = "false"
 
 The legacy v1 service schedules loaded waits only. The earlier tests used the two-package distribution, `marrow_sim_host` 0.1.0 with `marrow_sim_sched` 0.2.0. For that setup place both beside the station and use `marrow check mods --strict-wiring`. Install only one host.
 
-Check the server log for `Charging Gadgets scheduler=standalone` or `Charging Gadgets scheduler=marrow-sim-host`. The separate marker `Charging Gadgets unloaded=world-clock` confirms that the durable clock is active. `Charging Gadgets unloaded=disabled` confirms the server setting. The first successful hosted wake and first applied unloaded interval each log once. An invalid clock pauses unloaded work. A failed wake service returns loaded work to local scheduling for the session.
+Check the server log for `Charging Gadgets scheduler=standalone` or `Charging Gadgets scheduler=pulse`. The separate marker `Charging Gadgets unloaded=world-clock` confirms that the durable clock is active. `Charging Gadgets unloaded=disabled` confirms the server setting. The first successful hosted wake and first applied unloaded interval each log once. An invalid clock pauses unloaded work. A failed wake service returns loaded work to local scheduling for the session.
 
 Adding the provider grants no time to old saves. Removing it or disabling progress discards pending time while retaining the last recorded inventory, FE and paid fuel. See [time and saves](docs/behavior.md#time-sleep-and-saves) before changing a pack.
 

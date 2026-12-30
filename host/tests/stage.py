@@ -70,7 +70,7 @@ def fixture(root, key):
     service = ""
     if key == "refuse-drain":
         service = (
-            '    has_services: true, provides: ["blood_marrow.sim_sched_host.v1"]\n'
+            '    has_services: true, provides: ["pulse.sim.v1"]\n'
         )
     (target / "marrow.blood").write_text(f'''Mod {{
     id: "{name.replace("_", "-")}", name: "{label}", version: "0.1.0"
@@ -119,8 +119,12 @@ def main():
     if args.with_host:
         host = args.with_host
         if not (host / "marrow.blood").is_file():
-            host = host / "marrow_sim_host"
-        shutil.copytree(host, out / "marrow_sim_host")
+            if (host / "pulse" / "marrow.blood").is_file():
+                host = host / "pulse"
+            else:
+                host = host / "marrow_sim_host"
+        dest_name = "pulse" if 'id: "pulse"' in (host / "marrow.blood").read_text() else "marrow_sim_host"
+        shutil.copytree(host, out / dest_name)
         if 'id: "marrow-sim-sched"' in (host / "marrow.blood").read_text():
             shutil.copytree(host.parent / "marrow_sim_sched", out / "marrow_sim_sched")
     if args.fixture:

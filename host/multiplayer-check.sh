@@ -28,7 +28,7 @@ source="$(stage_build "$source")"
 python3 "$root/host/tests/multiplayer.py" "$tmp"
 checks=(--server-forbid-log 'Charging Gadgets scheduler failover=' --server-forbid-log 'Charging Gadgets unloaded=paused')
 if (( $# == 4 )); then
-    checks+=(--client-mod "$source" --server-expect-log 'Charging Gadgets scheduler=marrow-sim-host'
+    checks+=(--client-mod "$source" --server-expect-log 'Charging Gadgets scheduler=pulse'
         --server-expect-log 'Charging Gadgets unloaded=world-clock')
     source="$(stage_build "$4")"
 else

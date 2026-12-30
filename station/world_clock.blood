@@ -2,8 +2,17 @@ namespace charginggadgets
 
 // Optional, additive operations on the existing scheduler service. Keep the
 // v1 wake client unchanged. No scheduler or world clock is compiled into the mod.
-priv const CLOCK_SERVICE: str = "blood_marrow.sim_sched_host.v1"
+priv const CLOCK_SERVICE: str = "pulse.sim.v1"
+priv const LEGACY_CLOCK_SERVICE: str = "blood_marrow.sim_sched_host.v1"
 priv const CLOCK_FEATURES: u16 = 0x001Fu16
+
+priv fn resolve_clock_service() -> Option<u64> needs { marrow.Core } {
+    let pulse = marrow.service_hash(CLOCK_SERVICE)
+    if marrow.Core.service_exists(pulse) { return .Some(pulse) }
+    let legacy = marrow.service_hash(LEGACY_CLOCK_SERVICE)
+    if marrow.Core.service_exists(legacy) { return .Some(legacy) }
+    .None
+}
 
 @derive(Copy, Eq)
 pub struct WorldPoint {
@@ -58,8 +67,7 @@ pub fn decode_clock(ping: [u8], raw: [u8], ts: marrow.ServerTickState) -> Option
 
 pub fn sample_clock(completed: u64, at_edge: bool) -> Option<ClockSample>
     needs { marrow.Core, marrow.WorldRead } {
-    let service = marrow.service_hash(CLOCK_SERVICE)
-    if !marrow.Core.service_exists(service) { return .None }
+    let .Some(service) = resolve_clock_service() else { return .None }
     let .Some(ts) = marrow.WorldRead.server_tick_state() else { return .None }
     let query = [1u8, 0u8, 0u8, 0u8]
     let ping = [0u8; 24]

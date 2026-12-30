@@ -165,7 +165,7 @@ pub fn Alarms.take(mut a: Alarms, now: u64, machines: [Machine]) -> Vec<u64> nee
         if wake_connect() is .Some(t) {
             a.hosted = true
             a.clock = t
-            marrow.Core.log(.Info, "Charging Gadgets scheduler=marrow-sim-host")
+            marrow.Core.log(.Info, "Charging Gadgets scheduler=pulse")
         } else {
             marrow.Core.log(.Info, "Charging Gadgets scheduler=standalone")
         }
