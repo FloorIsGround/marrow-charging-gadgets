@@ -2,11 +2,11 @@
   "layers": [
     {
       "kind": "code",
-      "file": "charginggadgets-0.2.0.marrow",
-      "blake3": "18b0557609535e93a0842c5b109dd81e72646fe8494e7a23e0d915ffaa08080f",
-      "size": 63968,
+      "file": "charginggadgets-0.2.1.marrow",
+      "blake3": "77ab57112f7071496011c70246f6e0ddcd6b293fa79f00f1992e9f4eb842f0a1",
+      "size": 64771,
       "entries": 33,
-      "sha256": "849167d7aeeea0b162f0d9e403a18a7c220788568a451280c67a0a1dd0e4856a"
+      "sha256": "82619a5ac12f712f7539b30e28b049ec689b6e86d8d42bc5eb64dae99e123a0b"
     },
     {
       "kind": "assets",
@@ -18,9 +18,9 @@
     }
   ],
   "gameplay_sha256": {
-    "running": "39f30a7e521b6444c9f3b286b883894b1503e0cbf52cecee03d5f8bf317e6626",
-    "station": "979e849b71c469f71c41e0cac60a0f4372654c3adfa1afbed8886f4b631773d2",
-    "charging": "afcb4cfb1d1f0777f41d618e65795fb067cc9639993c450c7b86b06cc1febd44",
-    "full": "683d50a65e8f03e2e964a91bc9a3589ebf573f2bc8c5695aa5cde1af7cd69442"
+    "running": "6f73c6bcd69e13f5864714af1f75e9f7872980127898db41fc90c7a9530bdd65",
+    "station": "3c9217a517719abae90fd60a0c0adac2b080ecaf3fb69ad197027a40763826e5",
+    "charging": "f0f7ae2ecf9099c4e3632e36569a96d6bbcbefdb6d2fbe06885c85c5c56c7f36",
+    "full": "75f7aaa9b4f38d354e9e8880b852a7bbfe1412e6beccf8ad88d4a8ae408038e5"
   }
 }

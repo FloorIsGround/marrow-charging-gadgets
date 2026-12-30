@@ -5,7 +5,7 @@ An unofficial, independently written port of [Direwolf20's Charging Gadgets](htt
 <!-- release-gallery -->
 ![The front of a Charging Station changes as the fuel starts burning.](docs/media/running.png)
 
-[Download 0.2.0](https://github.com/FloorIsGround/marrow-charging-gadgets/releases/tag/v0.2.0) · Install on both client and server · [Release checks](release/README.md)
+[Download 0.2.1](https://github.com/FloorIsGround/marrow-charging-gadgets/releases/tag/v0.2.1) · Install on both client and server · [Release checks](release/README.md)
 
 <details>
 <summary>More gameplay screenshots</summary>
@@ -25,6 +25,10 @@ The full station holds 1,000,000 FE after burning five blocks of coal.
 </details>
 
 <!-- /release-gallery -->
+
+## Reload fix in 0.2.1
+
+Upgrade before opening important saves. When a chunk returned in 0.2.0, a section that was still loading could look like air and cause the station to lose its contents. The station now waits for its block before checking for a replacement. Restore a backup if the old version has already lost a station.
 
 ## Use the station
 

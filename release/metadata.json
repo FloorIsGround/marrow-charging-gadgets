@@ -3,7 +3,7 @@
   "module": "station",
   "name": "Charging Gadgets",
   "id": "charginggadgets",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "side": "both",
   "install": "Install on both client and server",
   "sdk": "^0.3.25",
@@ -26,7 +26,7 @@
   "upstream": "https://www.curseforge.com/minecraft/mc-mods/charging-gadgets/files/7983152",
   "proof": "https://github.com/Direwolf20-MC/ChargingGadgets/blob/9e464f1c5fcdb5f02cb8b1020f0fa9c2f5b0e97a/LICENSE.md",
   "upstream_license": "MIT",
-  "source_commit": "a03bf6d2b454fe7bfedc2cd97f9693593eb3c65f",
+  "source_commit": "aee6d645f744d199780e1cab260bf09a7d7b4801",
   "shots": [
     {
       "id": "running",
@@ -51,7 +51,7 @@
   "authors": "Direwolf20, Michael Hillcox and contributors",
   "summary": "Turn furnace fuel into energy for rechargeable tools. A Charging Station stores up to 1,000,000 FE and charges one item at a time.",
   "use": "Put fuel in the left slot and a compatible item in the right. One coal provides 20,000 FE over 32 running ticks. Hover over the gauge for exact energy and burn time.",
-  "limit": "The station works independently. With the optional Marrow Sim Host 0.2.0 on the server, a closed station can settle unloaded time using its own contents. Offline and frozen time earn nothing. The station keeps paid fuel at capacity. Back up worlds before upgrading because older versions cannot read the new saves.",
+  "limit": "Version 0.2.1 protects station contents while part of a chunk is still loading. It cannot restore entries already lost. The station works independently. With the optional Marrow Sim Host 0.2.0 on the server, a closed station can settle unloaded time using its own contents. Offline and frozen time earn nothing. The station keeps paid fuel at capacity. Back up worlds before upgrading because older versions cannot read the new saves.",
   "credit": "Five unmodified MIT textures and their notice accompany the independent Blood implementation. The screen uses native widgets.",
   "check": "The station started empty. The player shift-clicked five blocks of coal into the fuel slot, closed and reopened the menu, then verified the full 1,000,000 FE buffer."
 }
