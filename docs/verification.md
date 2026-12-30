@@ -184,7 +184,7 @@ The restart probe reproduces a load-order problem found during testing. A force-
 
 The unload probe removes the station's only ticket. It independently counts ticks with a live FULL heightmap and ticks with a mirrored column. It requires both to become unavailable and stay unavailable for 120 more running steps. After reacquiring the ticket, the expected balance equals the initial balance plus 625 FE per intervening loaded step. A player teleport or the vanilla loaded condition alone cannot establish the exact step at which a column leaves the mirror.
 
-The GPU checks require the right game version, zero traps, zero quarantined mods, zero dropped commands, specific UI or world state and nonblank screenshots. The disconnected clients allow expected offline profile and Realms errors. Logs, screenshots, player data and worlds stay outside this repository.
+The GPU checks require the right game version, zero traps, zero quarantined mods, zero dropped commands, specific UI or world state and nonblank screenshots. The disconnected clients allow expected offline profile and Realms errors. Raw lab logs, player data and worlds stay private. The release gallery uses separate gameplay captures.
 
 ## Boundaries
 

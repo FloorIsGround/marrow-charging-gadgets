@@ -2,6 +2,30 @@
 
 An unofficial, independently written port of [Direwolf20's Charging Gadgets](https://www.curseforge.com/minecraft/mc-mods/charging-gadgets) for **Minecraft 26.4.1**. One Charging Station converts furnace fuel to FE, stores up to **1,000,000 FE**, and charges one item at a time. One coal gives **20,000 FE** in 32 running ticks.
 
+<!-- release-gallery -->
+![The front of a Charging Station changes as the fuel starts burning.](docs/media/running.png)
+
+[Download 0.2.0](https://github.com/FloorIsGround/marrow-charging-gadgets/releases/tag/v0.2.0) · Install on both client and server · [Release checks](release/README.md)
+
+<details>
+<summary>More gameplay screenshots</summary>
+
+![The empty station beside a crafting table before any fuel is added.](docs/media/station.png)
+
+The empty station beside a crafting table before any fuel is added.
+
+![Blocks of coal burn in the left slot while the red energy gauge fills.](docs/media/charging.png)
+
+Blocks of coal burn in the left slot while the red energy gauge fills.
+
+![The full station holds 1,000,000 FE after burning five blocks of coal.](docs/media/full.png)
+
+The full station holds 1,000,000 FE after burning five blocks of coal.
+
+</details>
+
+<!-- /release-gallery -->
+
 ## Use the station
 
 Craft the station with four iron ingots, two redstone dust, two lapis lazuli and one block of coal.
