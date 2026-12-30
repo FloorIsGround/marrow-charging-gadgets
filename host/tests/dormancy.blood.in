@@ -1,0 +1,254 @@
+namespace station_dormancy
+
+// Independent observer. No scheduler calls or access to the station's save.
+// Boot one counts steps while resident and while away. Boot two probes the
+// first port after reload, a single step, then another real unload/reload.
+priv const X: i32 = 1027i32
+priv const Z: i32 = -1021i32
+priv const KEY: u64 = 73u64
+priv const TOOL: str = "mininggadgets:mininggadget"
+priv const BATTERY: str = "mininggadgets:energy_capacity"
+priv const TAG: str = "station_dormancy:sentinel"
+
+priv struct Trial {
+    priv phase: u32
+    priv total: u64
+    priv full: u64
+    priv first: u64
+}
+
+priv fn fresh() -> Trial {
+    Trial { phase: 0u32, total: 0u64, full: 0u64, first: 0u64 }
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(l) = marrow.state_claim_server<Trial>(fresh) else { return }
+    defer marrow.state_release(move l)
+    let prev = [0u8; 16]
+    let n = marrow.Save.load_blob(KEY, mut prev)
+    if n == -1i64 { return }
+    if n != 16i64 {
+        marrow.Core.log(.Error, "CG_DORMANT_ERROR meter save")
+        return
+    }
+    l.value.total = wire.get_u64_le(prev, 0u64)
+    l.value.full = wire.get_u64_le(prev, 8u64)
+    l.value.phase = 3u32
+    marrow.Core.log(.Info, "CG_DORMANT_BOOT2 total=${l.value.total} full=${l.value.full}")
+}
+
+priv fn insert(x: i32, id: str, n: i64) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.port_insert(0i32, x, 200i32, Z, prim.FACE_UP, marrow.PORT_DOMAIN_ITEM, prim.id_hash_full(id), 0u32, n, false) == n
+}
+
+priv fn fill(x: i32) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.port_insert(0i32, x, 200i32, Z, prim.FACE_UP, marrow.PORT_DOMAIN_ENERGY,
+        marrow.PORT_ENERGY_RESOURCE_HASH, 0u32, 999967i64, false) == 999967i64
+}
+
+priv fn insert_cell(x: i32, fe: i64) -> bool needs { marrow.WorldWrite } {
+    let patch = component.ComponentPatch.new()
+    let cap = component.encode_energy_i64(2000000i64)
+    let value = component.encode_energy_i64(fe)
+    patch.set_key(BATTERY, cap.view_of())
+    patch.set_key(component.KEY_ENERGY, value.view_of())
+    patch.set_key(TAG, [7u8, 1u8, 9u8])
+    let raw = component.encode_patch(patch)
+    let meta = marrow.WorldWrite.component_merge(0u32, raw.view_of())
+    meta != 0u32 && meta != marrow.META_ID_INVALID && marrow.WorldWrite.port_insert(
+        0i32, x, 200i32, Z, prim.FACE_UP, marrow.PORT_DOMAIN_ITEM, prim.id_hash_full(TOOL), meta, 1i64, false) == 1i64
+}
+
+priv fn check_cell(slot: marrow.PortSlotView, expected: u64) -> bool needs { marrow.WorldRead } {
+    if slot.amount != 1i64 || slot.resource_hash != prim.id_hash_full(TOOL) { return false }
+    let bytes = [0u8; 8192]
+    let n = marrow.WorldRead.component_export(slot.meta_id, mut bytes)
+    if n <= 0i64 || n.to_u64() > bytes.len() { return false }
+    let .Some(patch) = component.decode_patch(bytes[0u64..n.to_u64()]) else { return false }
+    let .Some(limit) = patch.get_payload(BATTERY) else { return false }
+    let .Some(val) = patch.get_payload(component.KEY_ENERGY) else { return false }
+    let .Some(tag) = patch.get_payload(TAG) else { return false }
+    component.decode_energy_i64(limit) == .Some(2000000i64)
+        && component.decode_energy_i64(val) == .Some(expected.to_i64()) && std.bytes.eq(tag, [7u8, 1u8, 9u8])
+}
+
+priv fn balance(x: i32) -> i64 needs { marrow.WorldRead } {
+    let row = [marrow.port_slot_view_empty()]
+    if marrow.WorldRead.port_slots_query(0i32, x, 200i32, Z, prim.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, 0u32, mut row) != 1u32
+        || row[0u64].resource_hash != marrow.PORT_ENERGY_RESOURCE_HASH { return -1i64 }
+    row[0u64].amount
+}
+
+priv fn slots(x: i32, mut rows: [marrow.PortSlotView]) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.port_slots_query(0i32, x, 200i32, Z, prim.FACE_SOUTH, marrow.PORT_DOMAIN_ITEM, 0u32, mut rows) == 2u32
+}
+
+priv fn setup() -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    for x in X..(X + 4i32) { if balance(x) != 0i64 { return false } }
+    insert(X, "minecraft:coal_block", 10i64) && fill(X + 1i32)
+        && insert(X + 1i32, "minecraft:coal_block", 10i64) && insert_cell(X + 1i32, 823i64)
+        && fill(X + 2i32) && insert(X + 2i32, "minecraft:coal", 17i64)
+        && insert(X + 3i32, "minecraft:lava_bucket", 1i64)
+}
+
+priv fn verify(ticks: u64) -> bool needs { marrow.WorldRead, marrow.Core } {
+    if ticks == 0u64 || ticks > 1500u64 { return false }
+    let rows = [marrow.port_slot_view_empty(); 2]
+    // A literal four-integer reference. The device opens space only AFTER
+    // this tick's generation. No closed-form production code is shared.
+    let tank = 999967u64
+    let device = 823u64
+    let fuel = 10u64
+    let prepaid = 0u64
+    for _ in 0u64..ticks {
+        // A 33 FE first tick splits the later burn boundary across two
+        // pieces. Spend the rest of that tick's budget on the next piece.
+        let budget = 625u64
+        while budget > 0u64 && tank < 1000000u64 {
+            if prepaid == 0u64 {
+                if fuel == 0u64 { break }
+                fuel -= 1u64
+                prepaid = 200000u64
+            }
+            let add = std.num.min(budget, std.num.min(prepaid, 1000000u64 - tank))
+            prepaid -= add
+            tank += add
+            budget -= add
+        }
+        let sent = std.num.min(tank, std.num.min(2500u64, 2000000u64 - device))
+        tank -= sent
+        device += sent
+        if prepaid == 0u64 && fuel > 0u64 && budget < 625u64 && tank < 1000000u64 {
+            fuel -= 1u64
+            prepaid = 200000u64
+        }
+    }
+    if tank + device + prepaid + 200000u64 * fuel != 3000790u64 { return false }
+    if balance(X) != (ticks * 625u64).to_i64() || !slots(X, mut rows)
+        || rows[0u64].amount != (9u64 - ticks / 320u64).to_i64() || rows[1u64].amount != 0i64 { return false }
+    if balance(X + 1i32) != tank.to_i64() || !slots(X + 1i32, mut rows)
+        || rows[0u64].amount != fuel.to_i64() || !check_cell(rows[1u64], device) {
+        marrow.Core.log(.Error, "CG_DORMANT_ERROR device expected=${device} tank=${tank} actual=${balance(X + 1i32)} spare=${fuel}")
+        return false
+    }
+    if balance(X + 2i32) != 1000000i64 || !slots(X + 2i32, mut rows)
+        || rows[0u64].amount != 16i64 || rows[1u64].amount != 0i64 { return false }
+    if balance(X + 3i32) != std.num.min(250000u64, ticks * 625u64).to_i64() || !slots(X + 3i32, mut rows)
+        || rows[0u64].resource_hash != prim.id_hash_full("minecraft:bucket") || rows[0u64].amount != 1i64 { return false }
+    marrow.Core.log(.Info, "CG_DORMANT_TALLY ticks=${ticks} stored=${tank} item=${device} fuel=${fuel} bucket=1")
+    true
+}
+
+priv fn save_counts(t: Trial) -> bool needs { marrow.Save } {
+    let data = [0u8; 16]
+    wire.put_u64_le(mut data, 0u64, t.total)
+    wire.put_u64_le(mut data, 8u64, t.full)
+    marrow.Save.save_blob(KEY, data)
+}
+
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Some(l) = marrow.state_claim_server<Trial>(fresh) else { return }
+    defer marrow.state_release(move l)
+    if l.value.phase == 8u32 && !save_counts(l.value) {
+        marrow.Core.log(.Error, "CG_DORMANT_ERROR could not save counts")
+    }
+}
+
+priv fn stopped(mut t: Trial, marker: u64, present: bool) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if t.phase == 0u32 && marker == prim.id_hash_full("minecraft:gold_block") {
+        if !present || !setup() { return false }
+        t.phase = 1u32
+        marrow.Core.log(.Info, "CG_DORMANT_INPUT four stations")
+    } else if t.phase == 1u32 && marker == prim.id_hash_full("minecraft:copper_block") {
+        if t.total < 11u64 { return true }
+        if !present || t.total != 11u64 || t.full != t.total || !verify(t.total) { return false }
+        t.phase = 2u32
+        marrow.Core.log(.Info, "CG_DORMANT_PARTIAL 11 steps")
+    } else if t.phase == 2u32 && marker == prim.id_hash_full("minecraft:lapis_block") {
+        if t.total < 531u64 { return true }
+        if present || t.total != 531u64 || t.full >= 411u64 || balance(X) != -1i64 { return false }
+        if !save_counts(t) { return false }
+        marrow.Core.log(.Info, "CG_DORMANT_SAVED total=${t.total} full=${t.full} no_port")
+        t.phase = 8u32
+    } else if (t.phase == 3u32 || t.phase == 6u32) && present {
+        let observed = balance(X)
+        let progress = observed == ((t.first + t.total) * 625u64).to_i64()
+        let delta = if progress { t.total } else { t.full }
+        let mode = if progress { "progress" } else { "resident" }
+        if t.total <= t.full || observed != ((t.first + delta) * 625u64).to_i64() || !verify(t.first + delta) {
+            marrow.Core.log(.Error, "CG_DORMANT_ERROR balance=${observed} prior=${t.first} total=${t.total} full=${t.full}")
+            return false
+        }
+        t.first += delta
+        t.total = 0u64
+        t.full = 0u64
+        if t.phase == 3u32 {
+            marrow.Core.log(.Info, "CG_ACROSS mode=${mode} ticks=${t.first} fe=${observed}")
+            t.phase = 4u32
+        } else {
+            marrow.Core.log(.Info, "CG_REPEAT mode=${mode} ticks=${t.first} fe=${observed}")
+            // The last gap was 33 FE. Remove every unlit coal, add a fresh
+            // device and verify the prepaid 19,967 FE remains available.
+            if marrow.WorldWrite.port_extract(0i32, X + 2i32, 200i32, Z, prim.FACE_WEST, marrow.PORT_DOMAIN_ITEM,
+                prim.id_hash_full("minecraft:coal"), 0u32, 16i64, false) != 16i64 || !insert_cell(X + 2i32, 0i64) { return false }
+            t.phase = 7u32
+        }
+    } else if t.phase == 4u32 && marker == prim.id_hash_full("minecraft:iron_block") {
+        if t.total < 1u64 { return true }
+        if !present || t.total != 1u64 || t.full != 1u64 || !verify(t.first + 1u64) { return false }
+        t.first += 1u64
+        t.total = 0u64
+        t.full = 0u64
+        t.phase = 5u32
+        marrow.Core.log(.Info, "CG_DORMANT_SINGLE exactly one step")
+    } else if t.phase == 5u32 && marker == prim.id_hash_full("minecraft:emerald_block") {
+        if t.total < 450u64 { return true }
+        if present || t.total != 450u64 || t.full >= 330u64 || balance(X) != -1i64 { return false }
+        t.phase = 6u32
+        marrow.Core.log(.Info, "CG_DORMANT_AWAY total=${t.total} full=${t.full} no_port")
+    } else if t.phase == 7u32 && marker == prim.id_hash_full("minecraft:diamond_block") {
+        if t.total < 410u64 { return true }
+        let rows = [marrow.port_slot_view_empty(); 2]
+        if !present || t.total != 410u64 || t.full != 410u64 || balance(X + 2i32) != 0i64
+            || !slots(X + 2i32, mut rows) || rows[0u64].amount != 0i64 || !check_cell(rows[1u64], 1019967u64) { return false }
+        t.phase = 9u32
+        marrow.Core.log(.Info, "CG_DORMANT_DRAIN item=1019967 buffer=0 spare=16")
+    }
+    true
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(l) = marrow.state_claim_server<Trial>(fresh) else { return }
+    defer marrow.state_release(move l)
+    if l.value.phase >= 9u32 { return }
+    let .Some(ts) = marrow.WorldRead.server_tick_state() else { return }
+    let full = marrow.WorldRead.heightmap_y(0i32, marrow.HEIGHTMAP_WORLD_SURFACE, X, Z).is_some()
+    let mirrored = marrow.WorldRead.is_loaded(0i32, 64i32, -64i32)
+    if ts.runs_normally {
+        if l.value.phase == 0u32 { return }
+        let away = l.value.phase == 3u32 || l.value.phase == 6u32 || l.value.phase == 8u32
+            || (l.value.phase == 2u32 && l.value.total >= 411u64)
+            || (l.value.phase == 5u32 && l.value.total >= 330u64)
+        if full != mirrored || (full && away) {
+            marrow.Core.log(.Error, "CG_DORMANT_ERROR unexpected running residence")
+            l.value.phase = 9u32
+            return
+        }
+        l.value.total += 1u64
+        if l.value.phase == 8u32 && l.value.total == 532u64 { marrow.Core.log(.Info, "CG_DORMANT_UNFROZEN") }
+        if full { l.value.full += 1u64 }
+        return
+    }
+    if !marrow.WorldRead.is_loaded(0i32, 0i32, 0i32) || full != mirrored { return }
+    let b = marrow.WorldRead.get_block(0i32, 0i32, 204i32, 2i32)
+    let .Some(meta) = marrow.WorldRead.block_meta(b) else { return }
+    if !stopped(mut l.value, meta.block_hash, full) {
+        marrow.Core.log(.Error, "CG_DORMANT_ERROR phase=${l.value.phase} total=${l.value.total} full=${l.value.full}")
+        l.value.phase = 9u32
+    }
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<Trial>()
+}

@@ -30,6 +30,12 @@ FIXTURES = {
         ".WorldRead, .WorldWrite, .Machine",
         ".ServerTick, .Shutdown",
     ),
+    "dormancy": (
+        "station_dormancy",
+        "Closed station two-boot observer",
+        ".WorldRead, .WorldWrite, .Machine, .Save",
+        ".WorldLoad, .WorldSave, .ServerTick, .Shutdown",
+    ),
     "unload": (
         "station_unload",
         "Charging Station column observer",
@@ -76,9 +82,11 @@ def fixture(root, key):
     second = "wire" if key == "refuse-drain" else "prim"
     extra = (
         ', Dep { name: "component", caps: [] }'
-        if key in ("batteries", "installed")
+        if key in ("batteries", "installed", "dormancy")
         else ""
     )
+    if key == "dormancy":
+        extra += ', Dep { name: "wire", caps: [] }'
     (target / "package.blood").write_text(f'''Package {{
     name: "{name}", caps: [], unloaded: ["marrow.blood"]
     deps: [Dep {{ name: "marrow", caps: [] }}, Dep {{ name: "{second}", caps: [] }}{extra}]
@@ -92,17 +100,29 @@ def main():
     parser.add_argument("output", type=Path, help="new scratch directory")
     parser.add_argument("--fixture", choices=FIXTURES)
     parser.add_argument(
-        "--with-host", type=Path, help="parent of marrow_sim_sched and marrow_sim_host"
+        "--station-source",
+        type=Path,
+        default=ROOT / "station",
+        help="station package for this stage of a version upgrade check",
+    )
+    parser.add_argument(
+        "--with-host",
+        type=Path,
+        help="self-contained host, or folder containing the host and its dependencies",
     )
     args = parser.parse_args()
     if args.with_host and args.fixture == "refuse-drain":
         parser.error("Use exactly one provider for the wake service.")
     out = args.output
     out.mkdir(parents=True, exist_ok=False)
-    shutil.copytree(ROOT / "station", out / "station")
+    shutil.copytree(args.station_source, out / "station")
     if args.with_host:
-        for package in ("marrow_sim_host", "marrow_sim_sched"):
-            shutil.copytree(args.with_host / package, out / package)
+        host = args.with_host
+        if not (host / "marrow.blood").is_file():
+            host = host / "marrow_sim_host"
+        shutil.copytree(host, out / "marrow_sim_host")
+        if 'id: "marrow-sim-sched"' in (host / "marrow.blood").read_text():
+            shutil.copytree(host.parent / "marrow_sim_sched", out / "marrow_sim_sched")
     if args.fixture:
         fixture(out, args.fixture)
 

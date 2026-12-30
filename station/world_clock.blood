@@ -1,0 +1,75 @@
+namespace charginggadgets
+
+// Optional, additive operations on the existing scheduler service. Keep the
+// v1 wake client unchanged. No scheduler or world clock is compiled into the mod.
+priv const CLOCK_SERVICE: str = "blood_marrow.sim_sched_host.v1"
+priv const CLOCK_FEATURES: u16 = 0x001Fu16
+
+@derive(Copy, Eq)
+pub struct WorldPoint {
+    pub epoch: u64
+    pub tick: u64
+    pub sequence: u64
+}
+
+pub fn no_point() -> WorldPoint {
+    WorldPoint { epoch: 0u64, tick: 0u64, sequence: 0u64 }
+}
+
+pub fn WorldPoint.valid(p: WorldPoint) -> bool {
+    p.epoch != 0u64 && p.epoch != NEVER && p.tick != 0u64 && p.tick != NEVER && p.sequence != NEVER
+}
+
+@derive(Copy, Eq)
+pub struct ClockSample {
+    pub point: WorldPoint
+    pub instance: u32
+    pub session: u64
+}
+
+priv fn clock_header(raw: [u8]) -> bool {
+    wire.get_u16_le(raw, 0u64) == 1u16 && wire.get_u16_le(raw, 2u64) == 0u16
+}
+
+priv fn supports_clock(ping: [u8]) -> bool {
+    ping.len() == 24u64 && clock_header(ping)
+        && (wire.get_u16_le(ping, 10u64) & CLOCK_FEATURES) == CLOCK_FEATURES
+        && wire.get_u32_le(ping, 12u64) != 0u32
+}
+
+/// Pin the advertised in-process instance separately from the durable epoch.
+/// A successful op6 with an unmounted save store is not proof of elapsed time.
+pub fn decode_clock(ping: [u8], raw: [u8], ts: marrow.ServerTickState) -> Option<ClockSample> {
+    if !supports_clock(ping) || raw.len() != 32u64 || !clock_header(raw) { return .None }
+    let frozen = ts.frozen && !ts.stepping && !ts.runs_normally
+    let flags = (if frozen { 1u8 } else { 0u8 }) | (if ts.sprinting { 2u8 } else { 0u8 })
+    let clock_flags = if ts.runs_normally { 3u8 } else { 1u8 }
+    if ping[7u64] != flags || raw[4u64] != flags || raw[5u64] != clock_flags
+        || wire.get_u16_le(raw, 6u64) != 0u16 { return .None }
+    let point = WorldPoint {
+        epoch: wire.get_u64_le(raw, 8u64),
+        tick: wire.get_u64_le(raw, 16u64),
+        sequence: wire.get_u64_le(raw, 24u64),
+    }
+    let session = wire.get_u64_le(ping, 16u64)
+    if !point.valid() || session > point.tick { return .None }
+    .Some(ClockSample { point, instance: wire.get_u32_le(ping, 12u64), session })
+}
+
+pub fn sample_clock(completed: u64, at_edge: bool) -> Option<ClockSample>
+    needs { marrow.Core, marrow.WorldRead } {
+    let service = marrow.service_hash(CLOCK_SERVICE)
+    if !marrow.Core.service_exists(service) { return .None }
+    let .Some(ts) = marrow.WorldRead.server_tick_state() else { return .None }
+    let query = [1u8, 0u8, 0u8, 0u8]
+    let ping = [0u8; 24]
+    if marrow.Core.service_call(service, 1u16, query, mut ping) != 24i64 || !supports_clock(ping) { return .None }
+    let raw = [0u8; 32]
+    if marrow.Core.service_call(service, 6u16, query, mut raw) != 32i64 { return .None }
+    let .Some(reading) = decode_clock(ping, raw, ts) else { return .None }
+    // Chunk notifications and first access can run before our server hook.
+    // The provider may already count this step. Never pay it here.
+    if reading.session != completed && !(at_edge && ts.runs_normally
+        && completed < NEVER && reading.session == completed + 1u64) { return .None }
+    .Some(reading)
+}

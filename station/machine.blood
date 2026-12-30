@@ -34,6 +34,7 @@ pub struct Machine {
     pub energy: u64
     pub limit: u64
     pub loaded: bool
+    pub check_owner: bool
     pub last: u64
     pub viewers: u64
     pub revision: u64
@@ -44,7 +45,7 @@ pub fn machine(p: Location, now: u64) -> Machine {
     Machine {
         pos: p, tank: empty_tank(), fuel: vacant(), device: vacant(), remainder: vacant(),
         price: 0u64, fuel_limit: 64u64, energy: 0u64, limit: 0u64,
-        loaded: false, last: now, viewers: 0u64, revision: 1u64, visible: .None,
+        loaded: false, check_owner: false, last: now, viewers: 0u64, revision: 1u64, visible: .None,
     }
 }
 
@@ -81,6 +82,12 @@ pub fn Machine.settle(mut m: Machine, now: u64) -> bool {
     if !m.loaded || now <= m.last { return false }
     let elapsed = now - m.last
     m.last = now
+    m.run_interval(elapsed)
+}
+
+/// The same closed system serves both clocks. No world, inventory lookup,
+/// callback or per-tick loop is needed, even after a very long absence.
+pub fn Machine.run_interval(mut m: Machine, elapsed: u64) -> bool {
     let p = advance(m.tank, m.price, m.fuel.count, m.limit - m.energy, elapsed)
     if p.charged == 0u64 && p.tank == m.tank && p.consumed == 0u64 { return false }
     if p.charged > 0u64 {

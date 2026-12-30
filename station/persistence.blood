@@ -3,6 +3,9 @@ namespace charginggadgets
 // MSAV1 guards the complete snapshot. Large worlds use alternating page sets
 // so that the manifest never points into a half-written replacement.
 pub const WORLD_KEY: u64 = 0x4347_5354_4154_494Fu64
+// The second key is only a receipt for an exact checksummed snapshot. An
+// interrupted publication or a spent receipt cannot authorize a second run.
+pub const SLEEP_KEY: u64 = 0x4347_534C_4545_5032u64
 priv const SCHEMA: u64 = 0x4347_5354_4F52_4531u64
 priv const PAGE: u64 = 524288u64
 priv const PAGED: u32 = 0x3147_5043u32
@@ -34,11 +37,31 @@ pub fn read_cargo(raw: [u8], mut at: u64) -> Option<Cargo> {
     .Some(move c)
 }
 
+// A closed, settled machine resident at a world save can start the next
+// session in a non-resident column. Its on-disk anchor is exactly the save
+// boundary. The live owner remains loaded and has no pending interval.
+priv fn save_anchor(db: Store, i: u64, end: u64) -> u64 {
+    if db.machines[i].viewers != 0u64 || db.machines[i].remaining() == 0u64 { return 0u64 }
+    if db.machines[i].loaded {
+        return if db.machines[i].last == db.now { end } else { 0u64 }
+    }
+    let start = db.sleep.starts.lookup(db.machines[i].pos) ?? 0u64
+    if start <= end { start } else { 0u64 }
+}
+
 pub fn snapshot(db: Store) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
+    let end = db.sleep.completed(db.now)
+    let extended = end > 0u64 && db.sleep.point.valid()
     b.push_u64_le(db.machines.len())
+    if extended {
+        b.push_u64_le(db.sleep.point.epoch)
+        b.push_u64_le(end)
+        b.push_u64_le(db.sleep.point.sequence)
+    }
     for i in 0u64..db.machines.len() {
         let p = db.machines[i].pos
+        if extended { b.push_u64_le(save_anchor(db, i, end)) }
         b.push_u32_le(p.dim.to_u32())
         b.push_u32_le(p.x.to_u32())
         b.push_u32_le(p.y.to_u32())
@@ -54,7 +77,7 @@ pub fn snapshot(db: Store) -> Vec<u8> {
         write_cargo(mut b, db.machines[i].remainder)
     }
     if b.len() > 0xFFFF_FFFFu64 { return [] }
-    save.encode_blob(SCHEMA, 1u32, b.view_of(), false)
+    save.encode_blob(SCHEMA, if extended { 2u32 } else { 1u32 }, b.view_of(), false)
 }
 
 pub fn restore(data: [u8]) -> Option<Store> {
@@ -64,21 +87,32 @@ pub fn restore(data: [u8]) -> Option<Store> {
             | save.SaveError.TooLarge | save.SaveError.CorruptStream | save.SaveError.UnsupportedVersion
             | save.SaveError.BadHeader | save.SaveError.DuplicateKey => return .None,
     }
-    if frame.schema_hash != SCHEMA || frame.schema_version != 1u32 { return .None }
+    let extended = frame.schema_version == 2u32
+    if frame.schema_hash != SCHEMA || (!extended && frame.schema_version != 1u32) { return .None }
     let raw = frame.payload.view_of()
-    if raw.len() < 8u64 { return .None }
+    let at = if extended { 32u64 } else { 8u64 }
+    if raw.len() < at { return .None }
     let count = wire.get_u64_le(raw, 0u64)
-    let at = 8u64
-    if count > (raw.len() - at) / 112u64 { return .None }
+    let fixed = if extended { 72u64 } else { 64u64 }
+    if count > (raw.len() - at) / (fixed + 48u64) { return .None }
     let db = new_store()
+    if extended {
+        db.sleep.point = WorldPoint {
+            epoch: wire.get_u64_le(raw, 8u64), tick: wire.get_u64_le(raw, 16u64),
+            sequence: wire.get_u64_le(raw, 24u64),
+        }
+    }
     for _ in 0u64..count {
-        if raw.len() - at < 64u64 { return .None }
+        if raw.len() - at < fixed { return .None }
+        let start = if extended { wire.get_u64_le(raw, at) } else { 0u64 }
+        if extended { at += 8u64 }
         let p = Location {
             dim: wire.get_i32_le(raw, at), x: wire.get_i32_le(raw, at + 4u64),
             y: wire.get_i32_le(raw, at + 8u64), z: wire.get_i32_le(raw, at + 12u64),
         }
         if db.positions.contains(p) { return .None }
         let m = machine(p, 0u64)
+        m.check_owner = extended
         m.tank = Tank {
             stored: wire.get_u64_le(raw, at + 16u64),
             prepaid: wire.get_u64_le(raw, at + 24u64),
@@ -105,6 +139,9 @@ pub fn restore(data: [u8]) -> Option<Store> {
         m.fuel = move fuel
         m.device = move device
         m.remainder = move rem
+        if start > 0u64 && db.sleep.point.valid() && start <= db.sleep.point.tick && m.remaining() > 0u64 {
+            let _ = db.sleep.starts.insert(p, start)
+        }
         let _ = db.add(move m)
     }
     if at != raw.len() { return .None }
@@ -134,7 +171,32 @@ priv fn persist(mut db: Store, data: [u8]) -> bool needs { marrow.Save } {
     true
 }
 
-pub fn checkpoint(mut db: Store) -> bool needs { marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+pub fn Store.revoke_seal(mut db: Store) -> bool needs { marrow.Save } {
+    if !db.sleep.sealed { return true }
+    if !marrow.Save.save_blob(SLEEP_KEY, [0u8]) { return false }
+    db.sleep.sealed = false
+    true
+}
+
+// Claim the receipt before releasing restored work. The marker covers the
+// entire MSAV1 frame, including positions, cargo, timestamps and paid fuel.
+// A missing/mismatched receipt loses only unverified time, never inventory.
+priv fn restore_committed(raw: [u8]) -> Option<Store> needs { marrow.Save } {
+    let .Some(db) = restore(raw) else { return .None }
+    if !db.sleep.starts.is_empty() {
+        let header = [0u8; 72]
+        let n = marrow.Save.load_blob(SLEEP_KEY, mut header)
+        db.sleep.sealed = true
+        if !db.revoke_seal() || n != save.BLOB_HEADER_BYTES.to_i64()
+            || !std.bytes.eq(header, raw[0u64..save.BLOB_HEADER_BYTES]) {
+            db.sleep.starts = Map.new<Location, u64>()
+        }
+        db.changed()
+    }
+    .Some(move db)
+}
+
+pub fn checkpoint(mut db: Store) -> bool needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
     if db.blocked { return false }
     db.checkpoint = NEVER
     for i in 0u64..db.machines.len() {
@@ -144,11 +206,26 @@ pub fn checkpoint(mut db: Store) -> bool needs { marrow.Save, marrow.WorldRead, 
             db.plan(i, false)
         }
     }
-    if !db.dirty { return true }
+    if !db.dirty && db.sleep.starts.is_empty() { return true }
+    // WorldSave also runs before the first and after the last tick. Never
+    // sample an uninitialized or torn-down clock. Seal only completed steps.
+    // The next boot must prove *exactly* the same durable boundary.
+    if db.sleep.active() && marrow.WorldRead.server_tick_state().is_some() {
+        let _ = db.verify_clock(true)
+    }
     let data = snapshot(db)
+    // Publish the matching receipt last, after all pages and the new root.
     if !persist(mut db, data.view_of()) {
         db.changed()
         return false
+    }
+    db.sleep.sealed = false
+    if wire.get_u32_le(data.view_of(), 8u64) == 2u32 {
+        if !marrow.Save.save_blob(SLEEP_KEY, data.view_of()[0u64..save.BLOB_HEADER_BYTES]) {
+            db.changed()
+            return false
+        }
+        db.sleep.sealed = true
     }
     db.dirty = false
     true
@@ -164,7 +241,7 @@ pub fn load_store() -> Option<Store> needs { marrow.Save } {
     if n != 16i64 {
         let raw = Vec.filled<u8>(n.to_u64(), 0u8)
         if marrow.Save.load_blob(WORLD_KEY, mut raw.view_of_mut()) != n { return .None }
-        return restore(raw.view_of())
+        return restore_committed(raw.view_of())
     }
     let bank = header[4u64]
     let len = wire.get_u64_le(header, 8u64)
@@ -178,7 +255,7 @@ pub fn load_store() -> Option<Store> needs { marrow.Save } {
         if marrow.Save.load_blob(page_key(bank, at / PAGE), mut buf.view_of_mut()) != size.to_i64() { return .None }
         data.push_bytes(buf.view_of()[0u64..size])
     }
-    let .Some(db) = restore(data.view_of()) else { return .None }
+    let .Some(db) = restore_committed(data.view_of()) else { return .None }
     db.bank = bank
     .Some(move db)
 }

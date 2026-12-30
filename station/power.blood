@@ -97,3 +97,13 @@ pub fn work_ticks(tank: Tank, price: u64, count: u64, demand: u64) -> u64 {
     }
     std.num.max(generate_ticks, ceil_ticks(transfer, DELIVERY))
 }
+
+// At most 99 native fuel items plus one prepaid piece, each priced
+// from a positive i32 furnace duration, supply at most 4,294,967,200
+// production steps. One initial blocked step still fits under this cap.
+pub const MAX_OFFSCREEN_TICKS: u64 = 4_294_967_295u64
+
+pub fn closed_ticks(start: u64, end: u64, useful: u64) -> u64 {
+    if start == 0u64 || end <= start || end == NEVER { return 0u64 }
+    std.num.min(std.num.min(end - start, useful), MAX_OFFSCREEN_TICKS)
+}

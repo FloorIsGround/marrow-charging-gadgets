@@ -25,7 +25,7 @@ if [[ -f "$source" && $source == *.clot ]]; then
 fi
 gen=$test_name
 params=()
-checks=(--expect-log 'Charging Gadgets 0.1.0 initialized')
+checks=(--expect-log 'Charging Gadgets 0.2.0 initialized')
 expect=standalone
 wake=0
 fail=0
@@ -47,9 +47,16 @@ case "$test_name" in
         wake=1
         shots=(one_fe after_port)
         checks+=(--expect-log 'Station port fixture passed' --forbid-log 'Station port fixture failed') ;;
-    unload)
+    unload|unload-v2)
+        gen=unload
         shots=(before_release away after_reload)
-        checks+=(--expect-log CG_LOADED_INITIAL --expect-log CG_UNLOADED --expect-log 'CG_RELOADED exact=120' --forbid-log CG_WRONG) ;;
+        mode=resident
+        if [[ $test_name == unload-v2 ]]; then
+            expect=marrow-sim-host
+            mode=progress
+            checks+=(--expect-log 'Charging Gadgets unloaded=world-clock' --expect-log 'Charging Gadgets settled first unloaded interval')
+        fi
+        checks+=(--expect-log CG_LOADED_INITIAL --expect-log CG_UNLOADED --expect-log "CG_RELOADED exact=120 mode=$mode " --forbid-log CG_WRONG) ;;
     installed)
         expect=marrow-sim-host
         wake=1
@@ -67,10 +74,17 @@ case "$test_name" in
     mining) shots=(mininggadget mininggadget_simple mininggadget_fancy) ;;
     interop) shots=(gadget jetpack charged_buffer gadget_returned jetpack_returned) ;;
     upgrade) shots=(table installed upgrade_begin upgrade_full) ;;
-    reload) shots=(presave restored reopened) ;;
+    reload|reload-v2)
+        gen=reload
+        shots=(presave restored reopened)
+        if [[ $test_name == reload-v2 ]]; then
+            expect=marrow-sim-host
+            wake=1
+            checks+=(--expect-log 'Charging Gadgets unloaded=world-clock')
+        fi ;;
     *) echo "Unknown station client scenario $test_name" >&2; exit 2 ;;
 esac
-checks+=(--expect-log "Charging Gadgets scheduler=$expect")
+checks+=(--expect-log "Charging Gadgets scheduler=$expect" --forbid-log 'Charging Gadgets unloaded=paused' --forbid-log 'Charging Gadgets ignored unmatched')
 if (( wake )); then
     checks+=(--expect-log 'Charging Gadgets received first hosted wake')
 else
@@ -83,12 +97,12 @@ else
 fi
 for shot in "${shots[@]}"; do checks+=(--expect-shot "$shot.png"); done
 python3 "$root/host/tests/$gen.py" "${params[@]}" "$tmp/$test_name.json"
-marrow-fleet run --marrow-runtime 0.3.25 --hosts "$host" --kind client --render gpu \
+marrow-fleet run --marrow-runtime "${MARROW_FLEET_RUNTIME:-0.3.25}" --hosts "$host" --kind client --render gpu \
     --scenario "$tmp/$test_name.json" --timeout 360 --out-dir "$out" --mod "$source" "${checks[@]}" \
     --forbid-log 're:(?i)(quarantined mod|HOOK_REENTRY_SKIPPED|sandbox violation|charging station save (failed|unreadable)|failed to parse(?! into SignedJWT: 0)|error loading|unhandled exception)'
 # Require exactly one selection per process. For a relaunch the fleet
 # collects each session separately, with the latest session also aliased.
-if [[ $test_name != reload ]]; then
+if [[ $gen != reload ]]; then
     python3 - "$out" "$expect" "$wake" "$fail" <<'PY'
 from pathlib import Path
 import sys

@@ -1,0 +1,666 @@
+namespace charginggadgets
+
+priv fn clock_frames(mut ping: [u8], mut raw: [u8], instance: u32, epoch: u64, session: u64, tick: u64, seq: u64, frozen: bool) {
+    ping[0u64] = 1u8
+    ping[7u64] = if frozen { 1u8 } else { 0u8 }
+    wire.put_u16_le(mut ping, 10u64, 63u16)
+    wire.put_u32_le(mut ping, 12u64, instance)
+    wire.put_u64_le(mut ping, 16u64, session)
+    raw[0u64] = 1u8
+    raw[4u64] = ping[7u64]
+    raw[5u64] = if frozen { 1u8 } else { 3u8 }
+    wire.put_u64_le(mut raw, 8u64, epoch)
+    wire.put_u64_le(mut raw, 16u64, tick)
+    wire.put_u64_le(mut raw, 24u64, seq)
+}
+
+priv fn present(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, instance: u32, epoch: u64,
+    session: u64, tick: u64, seq: u64, frozen: bool) {
+    let ts = marrow.server_tick_state_default()
+    ts.frozen = frozen
+    ts.runs_normally = !frozen
+    marrow.sim_set_server_tick_state(s, .Some(ts))
+    let service = marrow.service_hash("blood_marrow.sim_sched_host.v1")
+    let ping = [0u8; 24]
+    let raw = [0u8; 32]
+    clock_frames(mut ping, mut raw, instance, epoch, session, tick, seq, frozen)
+    marrow.sim_register_service_reply(s, service, 1u16, ping)
+    marrow.sim_register_service_reply(s, service, 2u16, [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8])
+    marrow.sim_register_service_reply(s, service, 5u16, [1u8, 0u8, 0u8, 0u8])
+    marrow.sim_register_service_reply(s, service, 6u16, raw)
+}
+
+priv fn clock_at(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, session: u64) {
+    present(s, 42u32, 61u64, session, session + 1000u64, 23u64, false)
+}
+
+priv fn owner_block(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Location, name: str) {
+    let c = p.chunk()
+    marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, true)
+    let id = prim.id_hash_full(name)
+    marrow.sim_set_block_meta(s, 100u32, .Some(marrow.BlockMeta {
+        block_hash: id, block_item_hash: id, clone_item_hash: id, fluid_hash: 0u64,
+        fluid_bucket_hash: 0u64, host_state_id: 100u32, light_emission: 0u8, flags: 0u8,
+    }))
+    provide { marrow.SimHost(s) } { marrow.WorldWrite.set_block(p.dim, p.x, p.y, p.z, 100u32) }
+}
+
+// Start with a real loaded tick and withdraw the owner. The remaining
+// interval has no loaded alarms and no ports.
+priv fn sleep_after_one(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, move m: Machine) -> Store {
+    let db = new_store()
+    let c = m.pos.chunk()
+    clock_at(s, 1u64)
+    owner_block(s, m.pos, STATION)
+    let i = db.add(move m)
+    db.plan(i, true)
+    provide { marrow.SimHost(s) } {
+        db.tick(true)
+        assert db.deadlines.hosted && db.sleep.active()
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, false)
+        db.chunk_event(c, false)
+        db.chunk_event(c, false)
+        assert !db.machines[i].loaded && db.deadlines.is_empty()
+    }
+    move db
+}
+
+test "world clock requires the complete durable protocol, live flags and consistent bounds" {
+    let ping = [0u8; 24]
+    let raw = [0u8; 32]
+    let ts = marrow.server_tick_state_default()
+    clock_frames(mut ping, mut raw, 1u32, 7u64, 2u64, 3u64, 0u64, false)
+    assert decode_clock(ping, raw, ts).is_some()
+    for n in 0u64..24u64 { assert decode_clock(ping[0u64..n], raw, ts).is_none() }
+    for n in 0u64..32u64 { assert decode_clock(ping, raw[0u64..n], ts).is_none() }
+    for i in 0u64..8u64 {
+        raw[i] ^= 1u8
+        assert decode_clock(ping, raw, ts).is_none()
+        raw[i] ^= 1u8
+    }
+    for i in [0u64, 1u64, 2u64, 3u64, 7u64, 10u64, 12u64] {
+        ping[i] ^= 1u8
+        assert decode_clock(ping, raw, ts).is_none()
+        ping[i] ^= 1u8
+    }
+    // A v1 host, and a v2 provider whose save store is not mounted.
+    ping[10u64] = 15u8
+    assert decode_clock(ping, raw, ts).is_none()
+    ping[10u64] = 63u8
+    raw[5u64] = 2u8
+    assert decode_clock(ping, raw, ts).is_none()
+    for bad in [0u64, NEVER] {
+        clock_frames(mut ping, mut raw, 1u32, bad, 0u64, 3u64, 0u64, false)
+        assert decode_clock(ping, raw, ts).is_none()
+        clock_frames(mut ping, mut raw, 1u32, 7u64, 0u64, bad, 0u64, false)
+        assert decode_clock(ping, raw, ts).is_none()
+    }
+    clock_frames(mut ping, mut raw, 1u32, 7u64, 8u64, 7u64, 0u64, false)
+    assert decode_clock(ping, raw, ts).is_none()
+    clock_frames(mut ping, mut raw, 1u32, 7u64, 2u64, 3u64, NEVER, false)
+    assert decode_clock(ping, raw, ts).is_none()
+}
+
+test "a world-clock reload settles once before the port, with freeze, step and an early provider hook" {
+    let s = marrow.sim_new()
+    let p = test_location()
+    let key = marrow.port_endpoint_key(p.dim, p.x, p.y, p.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+    let db = sleep_after_one(s, test_queued(4u64))
+    provide { marrow.SimHost(s) } {
+        assert db.sleep.starts.lookup(p) == .Some(1001u64)
+        assert marrow.sim_port_get(s, key).is_none()
+        for _ in 0u64..400u64 { db.tick(false) }
+        for _ in 0u64..37u64 { db.tick(true) }
+        assert db.now == 38u64 && db.machines[0u64].tank.stored == 625u64 && db.deadlines.is_empty()
+        clock_at(s, 39u64)
+        owner_block(s, p, STATION)
+        db.chunk_event(p.chunk(), true)
+        assert marrow.sim_port_get(s, key).is_some()
+        assert db.sleep.starts.is_empty() && db.machines[0u64].tank.stored == 23750u64
+        db.chunk_event(p.chunk(), true)
+        db.observe_chunks()
+        assert db.machines[0u64].tank.prepaid == 16250u64 && db.machines[0u64].fuel.count == 2u64
+        db.tick(true)
+        assert db.machines[0u64].tank.stored == 24375u64
+        db.chunk_event(p.chunk(), false)
+        present(s, 42u32, 61u64, 39u64, 1039u64, 24u64, true)
+        db.tick(false)
+        db.chunk_event(p.chunk(), true)
+        assert db.machines[0u64].tank.stored == 24375u64 && db.sleep.active()
+    }
+    marrow.sim_close(move s)
+}
+
+test "provider replacement, lost clock, skew, rollback or wake failure cancel an interval without replay" {
+    for bad in 0u32..7u32 {
+        let s = marrow.sim_new()
+        let p = test_location()
+        let db = sleep_after_one(s, test_queued(4u64))
+        provide { marrow.SimHost(s) } {
+            for _ in 0u64..15u64 { db.tick(true) }
+            match bad {
+                0u32 => present(s, 5u32, 61u64, 16u64, 1016u64, 23u64, false),
+                1u32 => present(s, 42u32, 62u64, 16u64, 1016u64, 23u64, false),
+                2u32 => present(s, 42u32, 61u64, 16u64, 1017u64, 23u64, false),
+                3u32 => present(s, 42u32, 61u64, 16u64, 1016u64, 20u64, false),
+                4u32 => clock_at(s, 18u64),
+                5u32 => marrow.sim_register_service_reply(s, marrow.service_hash("blood_marrow.sim_sched_host.v1"), 6u16, []),
+                _ => {
+                    // A pending wake that the host fails to deliver.
+                    let peer = test_queued(1u64)
+                    peer.pos.y += 1i32
+                    peer.last = db.now
+                    let j = db.add(move peer)
+                    db.plan(j, false)
+                    for _ in 0u64..32u64 { db.tick(true) }
+                    assert !db.deadlines.hosted
+                },
+            }
+            owner_block(s, p, STATION)
+            db.chunk_event(p.chunk(), true)
+            assert !db.sleep.active() && db.sleep.starts.is_empty()
+            assert db.machines[0u64].tank.stored == 625u64
+            clock_at(s, db.now)
+            db.chunk_event(p.chunk(), false)
+            assert db.sleep.starts.is_empty()
+            db.tick(true)
+            db.chunk_event(p.chunk(), true)
+            db.tick(true)
+            assert db.machines[0u64].tank.stored == 1250u64
+        }
+        marrow.sim_close(move s)
+    }
+}
+
+test "a checkpoint ties dormant cargo to exactly the same host save across two sessions" {
+    for mode in 0u64..6u64 {
+        let s = marrow.sim_new()
+        let p = test_location()
+        let db = sleep_after_one(s, test_queued(12u64))
+        provide { marrow.SimHost(s) } {
+            for _ in 0u64..48u64 { db.tick(true) }
+            clock_at(s, 49u64)
+            assert checkpoint(mut db) && db.sleep.sealed
+            assert db.machines[0u64].tank.stored == 625u64
+            let .Some(next) = load_store() else { assert false; return }
+            assert next.sleep.starts.lookup(p) == .Some(1001u64)
+            assert !next.machines[0u64].loaded && next.machines[0u64].last == 0u64
+            // No running tick has happened in this process yet.
+            let base = match mode { 1u64 => 1050u64, 2u64 => 1048u64, _ => 1049u64 }
+            let epoch = if mode == 3u64 { 70u64 } else { 61u64 }
+            let seq = if mode == 4u64 { 19u64 } else { 30u64 }
+            if mode == 5u64 { next.sleep.enabled = false }
+            present(s, 99u32, epoch, 1u64, base + 1u64, seq, false)
+            owner_block(s, p, STATION)
+            next.chunk_event(p.chunk(), true)
+            let balance = if mode == 0u64 { 30625u64 } else { 625u64 }
+            assert next.machines[0u64].tank.stored == balance && next.sleep.starts.is_empty()
+            next.tick(true)
+            assert next.machines[0u64].tank.stored == balance + 625u64
+            assert next.machines[0u64].tank.stored + next.machines[0u64].tank.prepaid
+                + next.machines[0u64].fuel.count * 20000u64 == 240000u64
+            assert checkpoint(mut next)
+            let .Some(last) = load_store() else { assert false; return }
+            assert last.machines[0u64].tank.stored == balance + 625u64
+            present(s, 77u32, epoch, 0u64, base + 1u64, seq, true)
+            last.chunk_event(p.chunk(), true)
+            assert last.machines[0u64].tank.stored == balance + 625u64
+        }
+        marrow.sim_close(move s)
+    }
+}
+
+test "a legacy or previously paused save cannot borrow the host's past on installation" {
+    let s = marrow.sim_new()
+    let p = test_location()
+    let db = new_store()
+    let i = db.add(test_queued(2u64))
+    provide { marrow.SimHost(s) } {
+        db.plan(i, true)
+        db.tick(true)
+        db.chunk_event(p.chunk(), false)
+        assert db.sleep.starts.is_empty() && checkpoint(mut db)
+        let raw = snapshot(db)
+        assert wire.get_u32_le(raw.view_of(), 8u64) == 1u32
+        let .Some(next) = load_store() else { assert false; return }
+        clock_at(s, 1u64)
+        for _ in 0u64..300u64 { next.tick(true) }
+        assert next.sleep.active() && next.sleep.starts.is_empty()
+        owner_block(s, p, STATION)
+        next.chunk_event(p.chunk(), true)
+        assert next.machines[0u64].tank.stored == 625u64
+        next.chunk_event(p.chunk(), false)
+        for _ in 0u64..4u64 { next.tick(true) }
+        clock_at(s, 304u64)
+        next.chunk_event(p.chunk(), true)
+        assert next.machines[0u64].tank.stored == 3125u64
+    }
+    marrow.sim_close(move s)
+}
+
+test "a missing, torn, spent or unwritable receipt drops elapsed time while preserving the owner" {
+    for fault in 0u64..6u64 {
+        let s = marrow.sim_new()
+        let p = test_location()
+        let db = sleep_after_one(s, test_queued(3u64))
+        provide { marrow.SimHost(s) } {
+            db.tick(true)
+            clock_at(s, 2u64)
+            if fault == 0u64 {
+                marrow.sim_set_faults(s, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SAVE_BLOB, 1u16, 1u16))
+                assert !checkpoint(mut db) && db.dirty
+            } else {
+                assert checkpoint(mut db)
+            }
+            if fault == 1u64 { assert marrow.Save.save_blob(SLEEP_KEY, [1u8, 2u8]) }
+            if fault == 2u64 { assert marrow.Save.save_blob(SLEEP_KEY, [0u8; 72]) }
+            if fault == 3u64 { marrow.sim_fail_save_reads(s, 2u16, 1u16) }
+            if fault == 4u64 {
+                let .Some(spent) = load_store() else { assert false; return }
+                assert spent.sleep.starts.contains(p)
+            }
+            if fault == 5u64 {
+                marrow.sim_set_faults(s, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SAVE_BLOB, 1u16))
+            }
+            let .Some(cold) = load_store() else { assert false; return }
+            assert cold.sleep.starts.is_empty() && cold.machines[0u64].tank.stored == 625u64
+            assert cold.machines[0u64].tank.prepaid == 19375u64 && cold.machines[0u64].fuel.count == 2u64
+            present(s, 77u32, 61u64, 1u64, 1003u64, 23u64, false)
+            owner_block(s, p, STATION)
+            cold.chunk_event(p.chunk(), true)
+            assert cold.machines[0u64].tank.stored == 625u64
+            cold.tick(true)
+            assert cold.machines[0u64].tank.stored == 1250u64
+        }
+        marrow.sim_close(move s)
+    }
+}
+
+test "save interrupted after settlement cannot spend the previous receipt again" {
+    let s = marrow.sim_new()
+    let db = sleep_after_one(s, test_queued(50u64))
+    let p = test_location()
+    provide { marrow.SimHost(s) } {
+        db.tick(true)
+        clock_at(s, 2u64)
+        assert checkpoint(mut db)
+        owner_block(s, p, STATION)
+        db.chunk_event(p.chunk(), true)
+        assert db.machines[0u64].tank.stored == 1250u64
+        marrow.sim_set_faults(s, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SAVE_BLOB, 1u16))
+        assert !checkpoint(mut db)
+        let .Some(prev) = load_store() else { assert false; return }
+        assert prev.sleep.starts.is_empty() && prev.machines[0u64].tank.stored == 625u64
+        assert checkpoint(mut db)
+        let .Some(retried) = load_store() else { assert false; return }
+        assert retried.machines[0u64].tank.stored == 1250u64 && retried.sleep.starts.lookup(p) == .Some(1002u64)
+    }
+    marrow.sim_close(move s)
+}
+
+test "only a proven owner can collect a dormant interval and an explicit replacement starts empty" {
+    for mode in 0u64..3u64 {
+        let s = marrow.sim_new()
+        let p = test_location()
+        let c = p.chunk()
+        let db = sleep_after_one(s, test_queued(2u64))
+        let key = marrow.port_endpoint_key(p.dim, p.x, p.y, p.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+        provide { marrow.SimHost(s) } {
+            for _ in 0u64..13u64 { db.tick(true) }
+            clock_at(s, 14u64)
+            db.chunk_event(c, true)
+            assert marrow.sim_port_get(s, key).is_none() && db.sleep.starts.contains(p)
+            if mode == 0u64 {
+                owner_block(s, p, "minecraft:stone")
+                db.reconcile()
+                assert db.machines.is_empty() && db.sleep.starts.is_empty()
+                assert !db.positions.contains(p) && !db.chunks.contains(c) && marrow.sim_port_get(s, key).is_none()
+                assert marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z) == 100u32
+            } else if mode == 1u64 {
+                owner_block(s, p, STATION)
+                let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { assert false; return }
+                lease.value = move db
+                marrow.state_release(move lease)
+                let ev = marrow.event_context_empty()
+                ev.dim = p.dim; ev.x = p.x; ev.y = p.y; ev.z = p.z
+                ev.block_hash = prim.id_hash_full(STATION)
+                marrow.sim_set_event_context(s, ev)
+                on_block_place()
+                let .Some(placed) = marrow.state_claim_server<Store>(new_store) else { assert false; return }
+                assert placed.value.machines.len() == 1u64 && placed.value.sleep.starts.is_empty()
+                assert placed.value.machines[0u64].tank == empty_tank() && placed.value.machines[0u64].fuel.count == 0u64
+                marrow.state_release(move placed)
+                on_shutdown()
+            } else {
+                owner_block(s, p, STATION)
+                marrow.sim_set_block_meta(s, 100u32, .None)
+                db.reconcile()
+                assert db.pending_loads.contains(c) && !db.machines[0u64].loaded && marrow.sim_port_get(s, key).is_none()
+                owner_block(s, p, STATION)
+                db.reconcile()
+                assert db.machines[0u64].tank.stored == 8750u64 && db.pending_loads.len() == 0u64
+            }
+        }
+        marrow.sim_close(move s)
+    }
+}
+
+test "the first committed break spends only the verified fuel before releasing physical slots" {
+    let s = marrow.sim_new()
+    let db = sleep_after_one(s, test_queued(5u64))
+    let p = test_location()
+    provide { marrow.SimHost(s) } {
+        for _ in 0u64..65u64 { db.tick(true) }
+        clock_at(s, 66u64)
+        marrow.sim_set_chunk_loaded(s, p.dim, p.chunk().cx, p.chunk().cz, true)
+        db.destroy(p)
+        db.destroy(p)
+        assert db.machines.is_empty() && db.sleep.starts.is_empty()
+        let drops = marrow.sim_dropped_items_ex(s)
+        assert drops.len() == 1u64 && drops[0u64].stack.amount == 2i64
+        assert drops[0u64].stack.key.bits == prim.id_hash_full("minecraft:coal")
+    }
+    marrow.sim_close(move s)
+}
+
+test "a dormant full tank sleeps without burning its partial credit or touching neighbors" {
+    let s = marrow.sim_new()
+    let m = test_queued(17u64)
+    m.tank.stored = CAPACITY - 33u64
+    let db = sleep_after_one(s, move m)
+    let p = test_location()
+    provide { marrow.SimHost(s) } {
+        assert db.sleep.starts.is_empty() && db.machines[0u64].tank.prepaid == 19967u64
+        for _ in 0u64..998u64 { db.tick(true) }
+        clock_at(s, 999u64)
+        owner_block(s, p, STATION)
+        db.chunk_event(p.chunk(), true)
+        assert db.machines[0u64].tank.stored == CAPACITY && db.machines[0u64].fuel.count == 16u64
+        assert db.machines[0u64].tank.prepaid == 19967u64 && db.deadlines.is_empty()
+        db.machines[0u64].remove(0u32, 16u64)
+        db.machines[0u64].device = plain(prim.id_hash_full("example:receiver"), 1u64)
+        db.machines[0u64].limit = 2000000u64
+        db.edited(0u64)
+        db.chunk_event(p.chunk(), false)
+        for _ in 0u64..999u64 { db.tick(true) }
+        assert db.machines[0u64].energy == 0u64
+        clock_at(s, 1998u64)
+        db.chunk_event(p.chunk(), true)
+        assert db.machines[0u64].energy == 1019967u64 && db.machines[0u64].tank == empty_tank()
+        assert stored_energy(db.machines[0u64].device) == .Some(1019967u64)
+    }
+    marrow.sim_close(move s)
+}
+
+test "an unloaded lava bucket becomes exactly one remainder even after a very long gap" {
+    let s = marrow.sim_new()
+    let db = new_store()
+    let p = test_location()
+    let bucket = prim.id_hash_full("minecraft:bucket")
+    let m = machine(p, 0u64)
+    m.loaded = true
+    m.price = 250000u64
+    m.fuel_limit = 1u64
+    m.fuel = plain(prim.id_hash_full("minecraft:lava_bucket"), 1u64)
+    m.remainder = plain(bucket, 1u64)
+    clock_at(s, 1u64)
+    provide { marrow.SimHost(s) } {
+        db.tick(true)
+        m.last = db.now
+        let i = db.add(move m)
+        db.chunk_event(p.chunk(), false)
+        db.now = 1000000000000u64
+        db.deadlines.clock = db.now
+        clock_at(s, db.now)
+        owner_block(s, p, STATION)
+        db.chunk_event(p.chunk(), true)
+        assert db.machines[i].tank.stored == 250000u64 && db.machines[i].fuel.item == bucket
+        assert db.machines[i].fuel.count == 1u64 && db.machines[i].price == 0u64 && db.machines[i].remainder.count == 0u64
+        assert db.deadlines.is_empty() && db.sleep.starts.is_empty()
+        db.chunk_event(p.chunk(), true)
+        assert db.machines[i].tank.stored == 250000u64 && db.machines[i].fuel.count == 1u64
+    }
+    marrow.sim_close(move s)
+}
+
+test "unloaded horizon covers the entire largest possible station with saturating interval bounds" {
+    assert closed_ticks(0u64, 100u64, 42u64) == 0u64
+    assert closed_ticks(201u64, 100u64, 42u64) == 0u64
+    assert closed_ticks(100u64, 100u64, 42u64) == 0u64
+    assert closed_ticks(100u64, NEVER, 42u64) == 0u64
+    assert closed_ticks(100u64, NEVER - 1u64, 42u64) == 42u64
+    assert closed_ticks(1u64, NEVER - 1u64, NEVER) == MAX_OFFSCREEN_TICKS
+    let price = fuel_value(2147483647i32)
+    let tank = Tank { original: price, prepaid: price, stored: CAPACITY }
+    let demand = 0x7FFF_FFFF_FFFF_FFFFu64
+    let useful = work_ticks(tank, price, 99u64, demand)
+    assert useful == 4294967201u64 && useful <= MAX_OFFSCREEN_TICKS
+    let p = advance(tank, price, 99u64, demand, closed_ticks(5u64, NEVER - 1u64, useful))
+    assert p.consumed == 99u64 && p.charged == CAPACITY + 100u64 * price && p.tank == empty_tank()
+}
+
+test "only explicit true settings allow progress and a missing value opts in with the host" {
+    let s = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        assert allow_unloaded()
+        for v in ["off", "false", "0", "unknown"] {
+            marrow.Save.cfg_set("unloaded_progress", v)
+            assert !allow_unloaded()
+        }
+        for v in ["on", "true", "1"] {
+            marrow.Save.cfg_set("unloaded_progress", v)
+            assert allow_unloaded()
+        }
+    }
+    marrow.sim_close(move s)
+}
+
+test "a partial multiblob checkpoint preserves one complete bank and binds only its own header" {
+    for fail in 0u16..4u16 {
+        let s = marrow.sim_new()
+        let db = new_store()
+        let body = Vec.filled<u8>(196608u64, 31u8)
+        for offset in 0i32..3i32 {
+            let m = test_queued(5u64)
+            m.pos.x += offset
+            m.device = plain(prim.id_hash_full("example:cell"), 1u64)
+            m.limit = 25000u64
+            let patch = component.ComponentPatch.new()
+            patch.set_key("example:data", body.view_of())
+            m.device.patch = component.encode_patch(patch)
+            let _ = db.add(move m)
+        }
+        clock_at(s, 1u64)
+        provide { marrow.SimHost(s) } {
+            db.tick(true)
+            for i in 0u64..3u64 {
+                assert db.settle(i)
+                db.machines[i].viewers = 0u64
+                db.detach(i)
+                db.park(i)
+            }
+            assert checkpoint(mut db) && db.bank == 1u8
+            clock_at(s, 2u64)
+            db.tick(true)
+            // Two pages, root, receipt. Simulate process loss after each
+            // possible prefix of successful writes to the other bank.
+            marrow.sim_set_faults(s, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_SAVE_BLOB, fail, 1u16))
+            assert !checkpoint(mut db)
+            let .Some(recovered) = load_store() else { assert false; return }
+            assert recovered.machines.len() == 3u64
+            for i in 0u64..3u64 {
+                assert recovered.machines[i].energy == 625u64
+                assert same_kind(recovered.machines[i].device, db.machines[i].device)
+            }
+            if fail < 3u16 {
+                assert recovered.sleep.starts.len() == 3u64 && recovered.sleep.point.tick == 1001u64
+                assert recovered.bank == 1u8
+            } else {
+                assert recovered.sleep.starts.is_empty() && recovered.sleep.point.tick == 1002u64
+                assert recovered.bank == 0u8
+            }
+        }
+        marrow.sim_close(move s)
+    }
+}
+
+test "the stop notification with missing tick state adds no time and no tolerance on restart" {
+    let s = marrow.sim_new()
+    let db = sleep_after_one(s, test_queued(4u64))
+    let p = test_location()
+    provide { marrow.SimHost(s) } {
+        for _ in 0u64..9u64 { db.tick(true) }
+        let .Some(current) = marrow.state_claim_server<Store>(new_store) else { assert false; return }
+        current.value = move db
+        marrow.state_release(move current)
+        marrow.sim_set_server_tick_state(s, .None)
+        on_server_tick()
+        on_world_save()
+        on_shutdown()
+        on_world_load()
+        // The game can save before any running step, while the server clock
+        // is unavailable. This must not authorize, advance or discard work.
+        on_world_save()
+        owner_block(s, p, STATION)
+        present(s, 99u32, 61u64, 1u64, 1011u64, 23u64, false)
+        on_server_tick()
+        // Repeating the same numbered hook cannot duplicate the first step.
+        on_server_tick()
+        let .Some(next) = marrow.state_claim_server<Store>(new_store) else { assert false; return }
+        assert next.value.now == 1u64 && next.value.sleep.active()
+        assert next.value.machines[0u64].loaded && next.value.machines[0u64].tank.stored == 6875u64
+        assert next.value.machines[0u64].tank.prepaid == 13125u64 && next.value.sleep.starts.is_empty()
+        marrow.state_release(move next)
+        on_shutdown()
+    }
+    marrow.sim_close(move s)
+}
+
+test "host removal invalidates a stored interval permanently, even on reinstallation" {
+    let s = marrow.sim_new()
+    let db = sleep_after_one(s, test_queued(5u64))
+    let p = test_location()
+    provide { marrow.SimHost(s) } {
+        for _ in 0u64..20u64 { db.tick(true) }
+        clock_at(s, 21u64)
+        assert checkpoint(mut db)
+        let .Some(local) = load_store() else { assert false; return }
+        assert local.sleep.starts.contains(p)
+        marrow.sim_register_service_reply(s, marrow.service_hash("blood_marrow.sim_sched_host.v1"), 5u16, [])
+        local.tick(true)
+        assert !local.deadlines.hosted && !local.sleep.active() && local.sleep.starts.is_empty()
+        assert checkpoint(mut local)
+        let .Some(again) = load_store() else { assert false; return }
+        present(s, 99u32, 61u64, 1u64, 1022u64, 23u64, false)
+        again.tick(true)
+        assert again.sleep.active()
+        owner_block(s, p, STATION)
+        again.chunk_event(p.chunk(), true)
+        assert again.machines[0u64].tank.stored == 625u64 && !again.sleep.reported
+    }
+    marrow.sim_close(move s)
+}
+
+test "a missing mirror closes the external port even before the next lifecycle drain" {
+    let s = marrow.sim_new()
+    let db = sleep_after_one(s, test_queued(3u64))
+    let p = test_location()
+    let c = p.chunk()
+    let q = marrow.port_io_request_empty()
+    q.dim = p.dim; q.x = p.x; q.y = p.y; q.z = p.z
+    q.op = marrow.PORT_IO_OP_INSERT
+    q.amount = 12i64
+    q.domain = marrow.PORT_DOMAIN_ENERGY
+    q.resource_hash = marrow.PORT_ENERGY_RESOURCE_HASH
+    q.slot_start = 0u32
+    provide { marrow.SimHost(s) } {
+        owner_block(s, p, STATION)
+        db.chunk_event(c, true)
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, false)
+        marrow.sim_set_port_io_request(s, .Some(q))
+        serve_port(mut db, q)
+        let .Some(r) = marrow.sim_take_port_io_reply(s) else { assert false; return }
+        assert r.amount_or_total == 0i64 && db.machines[0u64].tank.stored == 625u64
+        db.observe_chunks()
+        assert !db.machines[0u64].loaded && db.deadlines.is_empty()
+    }
+    marrow.sim_close(move s)
+}
+
+test "one clock sample covers an entire returning column and sleeping sends no polling traffic" {
+    let s = marrow.sim_new()
+    let db = new_store()
+    let c = test_location().chunk()
+    clock_at(s, 1u64)
+    for j in 0u64..64u64 {
+        let m = test_queued(3u64)
+        m.pos.y += j.to_i32()
+        owner_block(s, m.pos, STATION)
+        let i = db.add(move m)
+        db.plan(i, true)
+    }
+    provide { marrow.SimHost(s) } {
+        db.tick(true)
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, false)
+        db.chunk_event(c, false)
+        // Flush the cancellation batch before measuring the dormant state.
+        marrow.sim_register_service_reply(s, marrow.service_hash("blood_marrow.sim_sched_host.v1"), 2u16,
+            [1u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8])
+        db.tick(true)
+        assert db.deadlines.is_empty() && db.sleep.starts.len() == 64u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.service_bus.calls.truncate(0u64)
+        })
+        for _ in 0u64..10000u64 { db.tick(true) }
+        for m in db.machines { assert !m.loaded && m.tank.stored == 625u64 }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.service_bus.calls.is_empty()
+        })
+        clock_at(s, db.now)
+        marrow.sim_set_chunk_loaded(s, c.dim, c.cx, c.cz, true)
+        db.chunk_event(c, true)
+        db.chunk_event(c, true)
+        assert db.machines.len() == 64u64 && db.sleep.starts.is_empty() && db.deadlines.is_empty()
+        for m in db.machines {
+            assert m.loaded && m.tank.stored == 60000u64 && m.tank.prepaid == 0u64 && m.fuel.count == 0u64
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.service_bus.calls.len() == 2u64
+            assert st.service_bus.calls[0u64].op == 1u16 && st.service_bus.calls[1u64].op == 6u16
+        })
+    }
+    marrow.sim_close(move s)
+}
+
+test "a closed resident at save can start the next process away, but an open station cannot" {
+    for viewed in [false, true] {
+        let s = marrow.sim_new()
+        let db = new_store()
+        let m = test_queued(3u64)
+        if viewed { m.viewers = 1u64 }
+        let i = db.add(move m)
+        db.plan(i, true)
+        let p = test_location()
+        clock_at(s, 1u64)
+        provide { marrow.SimHost(s) } {
+            owner_block(s, p, STATION)
+            db.tick(true)
+            for _ in 0u64..6u64 { db.tick(true) }
+            clock_at(s, 7u64)
+            assert checkpoint(mut db)
+            assert db.machines[i].loaded && db.machines[i].tank.stored == 4375u64 && db.sleep.starts.is_empty()
+            marrow.sim_set_chunk_loaded(s, p.dim, p.chunk().cx, p.chunk().cz, false)
+            let .Some(next) = load_store() else { assert false; return }
+            assert next.sleep.starts.contains(p) == !viewed
+            present(s, 55u32, 61u64, 1u64, 1008u64, 24u64, false)
+            for _ in 0u64..40u64 { next.tick(true) }
+            assert next.machines[0u64].tank.stored == 4375u64 && next.deadlines.is_empty()
+            present(s, 55u32, 61u64, 40u64, 1047u64, 25u64, true)
+            owner_block(s, p, STATION)
+            next.chunk_event(p.chunk(), true)
+            let expected = if viewed { 4375u64 } else { 29375u64 }
+            assert next.machines[0u64].tank.stored == expected && next.sleep.starts.is_empty()
+        }
+        marrow.sim_close(move s)
+    }
+}

@@ -18,7 +18,7 @@ if (( $# == 3 )); then
 fi
 python3 "$root/host/tests/stage.py" "$tmp/mods" --fixture burst "${args[@]}"
 marrow check "$tmp/mods" --strict-wiring --check-textures
-marrow-fleet run --marrow-runtime 0.3.25 --hosts "$1" --kind server --mod "$tmp/mods" --level-type default --level-seed 1494613 --out-dir "$2" --timeout 240 --cmd-delay 2.2 --post-cmd-wait 3.0 \
+marrow-fleet run --marrow-runtime "${MARROW_FLEET_RUNTIME:-0.3.25}" --hosts "$1" --kind server --mod "$tmp/mods" --level-type default --level-seed 1494613 --out-dir "$2" --timeout 240 --cmd-delay 2.2 --post-cmd-wait 3.0 \
     --server-cmd 'forceload add 0 0' --server-cmd 'tick freeze' \
     --server-cmd 'fill 0 200 0 12 200 9 charginggadgets:charging_station[facing=north,active=false]' \
     --server-cmd 'setblock 0 204 2 minecraft:gold_block' --server-cmd 'tick rate 100' \

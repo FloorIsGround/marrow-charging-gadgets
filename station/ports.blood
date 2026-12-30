@@ -91,7 +91,12 @@ pub fn serve_port(mut db: Store, q: marrow.PortIoRequest)
         let _ = reply(0u64, true)
         return
     }
-    if db.blocked || !db.machines[i].loaded || (q.domain != marrow.PORT_DOMAIN_ITEM && q.domain != marrow.PORT_DOMAIN_ENERGY) {
+    // A mirror edge can precede our next chunk event drain. Close that
+    // narrow window to external I/O before touching the owner's inventory.
+    let c = p.chunk()
+    if db.blocked || !db.machines[i].loaded
+        || (db.sleep.active() && !marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz))
+        || (q.domain != marrow.PORT_DOMAIN_ITEM && q.domain != marrow.PORT_DOMAIN_ENERGY) {
         let _ = reply(0u64, true)
         return
     }

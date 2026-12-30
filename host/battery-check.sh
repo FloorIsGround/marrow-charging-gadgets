@@ -24,7 +24,7 @@ for i in 0 1 2 3; do
     cmd+=(--server-cmd "setblock $i 200 2 charginggadgets:charging_station[facing=north,active=false]")
     cmd+=(--server-cmd "setblock $i 201 2 minecraft:hopper[facing=down]{Items:[{Slot:0b,id:\"mininggadgets:${tools[$i]}\",count:1}]}")
 done
-marrow-fleet run --marrow-runtime 0.3.25 --hosts "$1" --kind server --mod "$src" --level-type default --level-seed 1494613 --out-dir "$2" --timeout 240 --cmd-delay 1.6 --post-cmd-wait 3.0 \
+marrow-fleet run --marrow-runtime "${MARROW_FLEET_RUNTIME:-0.3.25}" --hosts "$1" --kind server --mod "$src" --level-type default --level-seed 1494613 --out-dir "$2" --timeout 240 --cmd-delay 1.6 --post-cmd-wait 3.0 \
     --server-cmd 'forceload add 0 0' "${cmd[@]}" \
     --server-cmd 'tick sprint 100t' --server-cmd 'tick freeze' \
     --server-cmd 'setblock 0 204 2 minecraft:gold_block' \

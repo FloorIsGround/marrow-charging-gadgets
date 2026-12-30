@@ -3,7 +3,7 @@ namespace charginggadgets
 // Forward just the wire calls through the real provider's public entrypoint.
 // The player and world services use the SDK simulator. No FFI, networking,
 // Minecraft or serialization of the game world is included in this timing.
-priv layer HostBridge: marrow.Core needs { marrow.Core, marrow.WorldRead } {
+priv layer HostBridge: marrow.Core needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     fn service_exists(service_hash: u64) -> bool {
         service_hash == marrow.service_hash("blood_marrow.sim_sched_host.v1")
     }
@@ -57,6 +57,7 @@ priv fn timed_world(mode: u64, n: u64, stride: u64, sample: u64) -> (u64, u64) {
     }
     let elapsed = std.perf.now_ns() - start
     assert db.deadlines.hosted == (mode == 2u64) && db.deadlines.is_empty()
+    assert db.sleep.active() == (mode == 2u64 && EXPECT_WORLD_CLOCK)
     let sum = 0u64
     for i in 0u64..n {
         let t = db.machines[i].tank

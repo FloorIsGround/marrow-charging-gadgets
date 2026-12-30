@@ -20,6 +20,7 @@ pub struct Store {
     pub chunk_seq: u64
     pub pending_loads: Map<Chunk, u8>
     pub deadlines: Alarms
+    pub sleep: Dormancy
     pub menus: Vec<Viewer>
     pub devices: Catalog
     pub dirty: bool
@@ -32,7 +33,7 @@ pub fn new_store() -> Store {
     Store {
         now: 0u64, machines: [], positions: Map.new<Location, u64>(),
         chunks: Map.new<Chunk, Vec<Location>>(), chunk_seq: 0u64, pending_loads: Map.new<Chunk, u8>(),
-        deadlines: Alarms.new(),
+        deadlines: Alarms.new(), sleep: Dormancy.new(),
         menus: [], devices: blank_catalog(), dirty: false, blocked: false,
         checkpoint: NEVER, bank: 0u8,
     }
@@ -73,6 +74,7 @@ pub fn Store.plan(mut db: Store, i: u64, immediate: bool) {
 pub fn Store.forget(mut db: Store, i: u64) {
     let p = db.machines[i].pos
     let _ = db.positions.remove(p)
+    let _ = db.sleep.starts.remove(p)
     db.deadlines.cancel(i)
     let c = p.chunk()
     if db.chunks.remove(c) is .Some(members) {
@@ -135,14 +137,39 @@ pub fn Store.edited(mut db: Store, i: u64) needs { marrow.WorldRead, marrow.Worl
     refresh_light(mut db.machines[i])
 }
 
-pub fn Store.attach(mut db: Store, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
-    if db.machines[i].loaded { return }
+@derive(Copy, Eq)
+pub enum Attachment { Ready, Waiting, Replaced }
+
+// Only attach a restored sleeper after confirming the physical owner. Its
+// old state is never published via a port at a replacement block's position.
+pub fn Store.attach_checked(mut db: Store, i: u64, mut verified: bool) -> Attachment
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if db.machines[i].loaded { return .Ready }
+    let p = db.machines[i].pos
+    if db.machines[i].check_owner {
+        let c = p.chunk()
+        if !marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz) { return .Waiting }
+        let state = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+        let .Some(meta) = marrow.WorldRead.block_meta(state) else { return .Waiting }
+        if meta.block_hash != prim.id_hash_full(STATION) { return .Replaced }
+        if !db.sleep.checked && db.sleep.starts.contains(p) && marrow.WorldRead.server_tick_state().is_none() {
+            return .Waiting
+        }
+        db.resume_work(i, mut verified)
+        db.machines[i].check_owner = false
+    }
     db.machines[i].last = db.now
     db.machines[i].loaded = true
     db.machines[i].visible = .None
     register_ports(db.machines[i].pos)
     db.plan(i, true)
     refresh_light(mut db.machines[i])
+    .Ready
+}
+
+pub fn Store.attach(mut db: Store, i: u64) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let verified = false
+    let _ = db.attach_checked(i, mut verified)
 }
 
 pub fn Store.detach(mut db: Store, i: u64) needs { marrow.WorldWrite } {
@@ -154,7 +181,7 @@ pub fn Store.detach(mut db: Store, i: u64) needs { marrow.WorldWrite } {
     unregister_ports(db.machines[i].pos)
 }
 
-pub fn Store.get_or_create(mut db: Store, p: Location) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+pub fn Store.get_or_create(mut db: Store, p: Location) -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let i = if db.positions.lookup(p) is .Some(existing) {
         existing
     } else {
@@ -172,6 +199,11 @@ pub fn Store.tick(mut db: Store, runs: bool) needs { marrow.Core, marrow.WorldRe
     if !runs { return }
     db.now += 1u64
     let ready = db.deadlines.take(db.now, db.machines.view_of())
+    if !db.sleep.checked {
+        let _ = db.verify_clock(false)
+    } else if db.sleep.active() && (!db.deadlines.hosted || db.deadlines.clock != db.now) {
+        db.pause_clock()
+    }
     for i in ready {
         if !db.machines[i].loaded { continue }
         let _ = db.settle(i)

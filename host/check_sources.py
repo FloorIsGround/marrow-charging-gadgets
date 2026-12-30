@@ -1,13 +1,16 @@
-"""Check cleared textures, legal notices and the optional service adapter."""
+"""Check provenance and the complete install, including the generated catalog."""
 
+import argparse
 import hashlib
-import sys
+import json
+import subprocess
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MOD = ROOT / "station"
 TEXTURES = MOD / "assets/charginggadgets/textures/block"
+MOTION_TAG = Path("data/minecraft/tags/block/blocks_motion_no_leaves.json")
 HASHES = {
     "bottom": "889e9ba5ee8de478db82d48baca5642038f59a59e623aafdd80c989f3994d4de",
     "frontoff": "04894a20dabb1b93e14083ee66be05374ca1eb6f13a35c628cb98bb581895ddc",
@@ -33,7 +36,28 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def verify(pack=None):
+def check_layers(folder):
+    # Checking the source alone misses block-shape warnings. They require
+    # the catalog in the code archive alongside the tags in the asset ZIP.
+    check = subprocess.run(
+        ["marrow", "check", folder, "--sandbox", "--strict-wiring", "--check-textures"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    print(check.stdout, end="")
+    require(check.returncode == 0, "Packaged layer check failed")
+    require("warning:" not in check.stdout.lower(), "Packaged layer warning")
+
+
+def verify(pack=None, unpack=None):
+    tag = json.loads((MOD / MOTION_TAG).read_text())
+    require(
+        tag.get("replace") is False
+        and tag.get("values") == ["charginggadgets:charging_station"],
+        "Station must extend the vanilla motion heightmap tag",
+    )
     pngs = {TEXTURES / f"charging_station_{k}.png": v for k, v in HASHES.items()}
     require(set(MOD.rglob("*.png")) == set(pngs), "Unexpected or missing texture")
     for path, expected in pngs.items():
@@ -51,17 +75,45 @@ def verify(pack=None):
     if pack:
         (code,) = pack.glob("*.marrow")
         (assets,) = pack.glob("*.zip")
+        if unpack:
+            unpack.mkdir(parents=True, exist_ok=False)
         with zipfile.ZipFile(code) as archive:
+            require(
+                "content.mcnt" in archive.namelist() and archive.read("content.mcnt"),
+                "Missing block catalog",
+            )
+            if unpack:
+                archive.extractall(unpack)
             for name in ["LICENSE", *LICENSES]:
                 require(archive.read(name) == (MOD / name).read_bytes(), name)
         with zipfile.ZipFile(assets) as archive:
+            require(
+                MOTION_TAG.as_posix() in archive.namelist()
+                and archive.read(MOTION_TAG.as_posix())
+                == (MOD / MOTION_TAG).read_bytes(),
+                "Missing or changed motion heightmap tag",
+            )
+            if unpack:
+                archive.extractall(unpack)
             for path, expected in pngs.items():
                 require(
                     digest(archive.read(path.relative_to(MOD).as_posix())) == expected,
                     path.name,
                 )
-    print("Verified five textures, both MIT notices and the optional service adapter.")
+        if unpack:
+            check_layers(unpack)
+    print(
+        "Verified five textures, both MIT notices, motion tag and optional service adapter."
+    )
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]) if len(sys.argv) > 1 else None)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pack", type=Path, nargs="?")
+    parser.add_argument(
+        "--unpack", type=Path, help="new directory for both archive layers"
+    )
+    args = parser.parse_args()
+    if args.unpack and not args.pack:
+        parser.error("--unpack requires a pack directory")
+    verify(args.pack, args.unpack)

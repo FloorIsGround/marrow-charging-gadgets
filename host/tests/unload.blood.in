@@ -6,13 +6,14 @@ priv struct Reading {
     priv phase: u32
     priv start: i64
     priv mirrored: i64
+    priv steps: i64
     priv full: i64
     priv away: i64
     priv seen: u32
 }
 
 priv fn empty() -> Reading {
-    Reading { phase: 0u32, start: 0i64, mirrored: 0i64, full: 0i64, away: 0i64, seen: 0u32 }
+    Reading { phase: 0u32, start: 0i64, steps: 0i64, mirrored: 0i64, full: 0i64, away: 0i64, seen: 0u32 }
 }
 
 priv fn stored() -> i64 needs { marrow.WorldRead } {
@@ -47,6 +48,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
         marrow.Core.log(.Info, "CG_RESIDENCE full=${full} mirrored=${mirror}")
     }
     if t.runs_normally {
+        l.value.steps += 1i64
         if full { l.value.full += 1i64 }
         if mirror { l.value.mirrored += 1i64 }
         if l.value.phase == 2u32 && !full && !mirror { l.value.away += 1i64 }
@@ -58,11 +60,13 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
     }
     if info.block_hash != prim.id_hash_full("minecraft:diamond_block") || !mirror || !full { return }
     let fe = stored()
-    let expected = l.value.start + 625i64 * l.value.full
-    if l.value.away == 120i64 && fe == expected && l.value.mirrored == l.value.full {
-        marrow.Core.log(.Info, "CG_RELOADED exact=120 fe=${fe}")
+    let resident = l.value.start + 625i64 * l.value.full
+    let simulated = l.value.start + 625i64 * l.value.steps
+    if l.value.away == 120i64 && l.value.steps == 520i64 && l.value.mirrored == l.value.full && (fe == resident || fe == simulated) {
+        let mode = if fe == simulated { "progress" } else { "resident" }
+        marrow.Core.log(.Info, "CG_RELOADED exact=120 mode=${mode} fe=${fe} full=${l.value.full} steps=${l.value.steps}")
     } else {
-        marrow.Core.log(.Error, "CG_WRONG away=${l.value.away} charged=${fe} expected=${expected} full=${l.value.full} mirror=${l.value.mirrored}")
+        marrow.Core.log(.Error, "CG_WRONG away=${l.value.away} charged=${fe} resident=${resident} simulated=${simulated} full=${l.value.full} mirror=${l.value.mirrored}")
     }
     l.value.phase = 3u32
 }

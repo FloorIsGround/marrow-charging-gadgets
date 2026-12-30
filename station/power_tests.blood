@@ -112,3 +112,31 @@ test "huge elapsed and largest native fuel never overflow" {
     let p = advance(empty_tank(), price, 99u64, 0x7FFF_FFFF_FFFF_FFFFu64, NEVER)
     assert p.charged == price * 99u64 && p.tank == empty_tank() && p.consumed == 99u64
 }
+
+test "randomized catch-up inside a closed station respects exact device and fuel boundaries" (seed: u64) {
+    let s = seed
+    for i in 0u64..64u64 {
+        let m = test_queued(sample(mut s, 64u64) + 1u64)
+        m.loaded = false
+        m.price = if i % 4u64 == 0u64 { 200000u64 } else { 20000u64 }
+        m.tank.stored = if i % 3u64 == 0u64 { CAPACITY - sample(mut s, 625u64) } else { sample(mut s, CAPACITY + 1u64) }
+        m.tank.prepaid = sample(mut s, 20001u64)
+        if m.tank.prepaid != 0u64 { m.tank.original = 20000u64 }
+        m.device = plain(prim.id_hash_full("example:cell"), 1u64)
+        m.limit = if i % 2u64 == 0u64 { 2000000u64 } else { 500000u64 }
+        m.energy = if i % 5u64 == 0u64 { m.limit - sample(mut s, 2501u64) } else { sample(mut s, m.limit) }
+        assert charge_patch(mut m.device, m.energy, m.limit)
+        let before = m.tank
+        let count = m.fuel.count
+        let price = m.price
+        let initial = m.energy
+        let n = sample(mut s, 2750u64)
+        let split = sample(mut s, n + 1u64)
+        let expected = reference(before, price, count, m.limit - initial, n)
+        let _ = m.run_interval(closed_ticks(9u64, 9u64 + split, m.remaining()))
+        let _ = m.run_interval(closed_ticks(9u64 + split, 9u64 + n, m.remaining()))
+        assert m.tank == expected.tank && m.fuel.count == count - expected.consumed
+        assert m.energy == initial + expected.charged && stored_energy(m.device) == .Some(m.energy)
+        assert before.stored + before.prepaid + price * expected.consumed == m.tank.stored + m.tank.prepaid + expected.charged
+    }
+}

@@ -58,10 +58,11 @@ pub fn Store.show(mut db: Store, j: u64, i: u64) needs { marrow.Net } {
 }
 
 pub fn Store.open(mut db: Store, pid: u32, p: Location)
-    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
     if db.blocked || !reachable(pid, p) || state_at(p).is_none() { return }
     if db.menu(pid) is .Some(old) { db.dismiss(old, true) }
     let i = db.get_or_create(p)
+    if !db.machines[i].loaded { return }
     let _ = db.settle(i)
     refresh_light(mut db.machines[i])
     db.plan(i, false)

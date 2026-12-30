@@ -1,0 +1,123 @@
+namespace charginggadgets
+
+// Only the owner keeps work and its durable starting point. A host proves
+// time, never supplies items, FE or a recipe. Dormant entries have no alarm.
+pub struct Dormancy {
+    pub enabled: bool
+    pub checked: bool
+    pub instance: u32
+    pub origin: u64
+    pub point: WorldPoint
+    pub starts: Map<Location, u64>
+    pub sealed: bool
+    pub reported: bool
+    pub last_running_hook: Option<u64>
+}
+
+pub fn Dormancy.new() -> Dormancy {
+    Dormancy {
+        enabled: true, checked: false, instance: 0u32, origin: 0u64, point: no_point(),
+        starts: Map.new<Location, u64>(), sealed: false, reported: false, last_running_hook: .None,
+    }
+}
+
+pub fn allow_unloaded() -> bool needs { marrow.Save } {
+    let v = marrow.Save.cfg_get("unloaded_progress", "true")
+    v == "true" || v == "on" || v == "1"
+}
+
+pub fn Dormancy.active(d: Dormancy) -> bool {
+    d.instance != 0u32
+}
+
+pub fn Dormancy.completed(d: Dormancy, now: u64) -> u64 {
+    if !d.active() || now >= NEVER - d.origin { return 0u64 }
+    d.origin + now
+}
+
+priv fn Store.discard_history(mut db: Store) {
+    if !db.sleep.starts.is_empty() {
+        db.sleep.starts = Map.new<Location, u64>()
+        db.changed()
+    }
+}
+
+pub fn Store.pause_clock(mut db: Store) needs { marrow.Core } {
+    if db.sleep.active() { marrow.Core.log(.Warn, "Charging Gadgets unloaded=paused (clock unavailable)") }
+    db.discard_history()
+    db.sleep.instance = 0u32
+    db.sleep.checked = true
+}
+
+/// A world restart changes the host instance. The new session must begin at
+/// exactly the station's saved watermark. Reject either half of a skewed save.
+/// During a session require the same instance, epoch and clock offset as well
+/// as a nondecreasing global sequence. Other consumers can advance the latter.
+pub fn Store.verify_clock(mut db: Store, at_edge: bool) -> bool needs { marrow.Core, marrow.WorldRead } {
+    if db.sleep.checked && !db.sleep.active() { return false }
+    if !db.sleep.enabled || (db.deadlines.checked && !db.deadlines.hosted) {
+        db.pause_clock()
+        return false
+    }
+    let .Some(s) = sample_clock(db.now, at_edge) else {
+        db.pause_clock()
+        return false
+    }
+    let origin = s.point.tick - s.session
+    let prev = db.sleep.point
+    if db.sleep.checked {
+        if s.instance != db.sleep.instance || s.point.epoch != prev.epoch || origin != db.sleep.origin
+            || s.point.tick < prev.tick || s.point.sequence < prev.sequence {
+            db.pause_clock()
+            return false
+        }
+    } else {
+        if !db.sleep.starts.is_empty() && (!prev.valid() || s.point.epoch != prev.epoch
+            || prev.tick != origin || prev.sequence > s.point.sequence) {
+            db.discard_history()
+            marrow.Core.log(.Warn, "Charging Gadgets ignored unmatched unloaded history")
+        }
+        db.sleep.checked = true
+        db.sleep.instance = s.instance
+        db.sleep.origin = origin
+        marrow.Core.log(.Info, "Charging Gadgets unloaded=world-clock")
+    }
+    db.sleep.point = s.point
+    true
+}
+
+/// A new block at the same coordinates cannot redeem the previous
+/// machine's work, even if a subsequent checkpoint is interrupted.
+pub fn Store.retire_owner(mut db: Store, i: u64) needs { marrow.Core, marrow.Save } {
+    if db.sleep.starts.contains(db.machines[i].pos) && !db.revoke_seal() { db.pause_clock() }
+    db.forget(i)
+}
+
+pub fn Store.park(mut db: Store, i: u64) {
+    let start = db.sleep.completed(db.now)
+    if start == 0u64 || db.machines[i].loaded || db.machines[i].viewers != 0u64
+        || db.machines[i].remaining() == 0u64 { return }
+    let _ = db.sleep.starts.insert(db.machines[i].pos, start)
+    db.changed()
+}
+
+/// Consume once, before port publication, opening, or a committed break.
+/// The same check covers every station in a single chunk attachment.
+pub fn Store.resume_work(mut db: Store, i: u64, mut verified: bool) needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let p = db.machines[i].pos
+    if db.machines[i].loaded || !db.sleep.starts.contains(p) { return }
+    if !verified {
+        if !db.verify_clock(true) { return }
+        if !db.revoke_seal() { db.pause_clock(); return }
+        verified = true
+    }
+    let .Some(start) = db.sleep.starts.remove(p) else { return }
+    db.changed()
+    let end = db.sleep.completed(db.now)
+    if db.machines[i].viewers != 0u64 { return }
+    let elapsed = closed_ticks(start, end, db.machines[i].remaining())
+    if elapsed > 0u64 && db.machines[i].run_interval(elapsed) && !db.sleep.reported {
+        db.sleep.reported = true
+        marrow.Core.log(.Info, "Charging Gadgets settled first unloaded interval")
+    }
+}

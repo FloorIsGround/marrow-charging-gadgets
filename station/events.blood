@@ -1,7 +1,7 @@
 namespace charginggadgets
 
 pub fn on_init() needs { marrow.Core } {
-    marrow.Core.log(.Info, "Charging Gadgets 0.1.0 initialized")
+    marrow.Core.log(.Info, "Charging Gadgets 0.2.0 initialized")
 }
 
 pub fn on_shutdown() needs { marrow.Core } {
@@ -13,6 +13,11 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.Data } {
     let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
     if load_store() is .Some(db) {
         db.devices = catalog()
+        db.sleep.enabled = allow_unloaded()
+        if !db.sleep.enabled {
+            db.pause_clock()
+            marrow.Core.log(.Info, "Charging Gadgets unloaded=disabled")
+        }
         db.defer_restored_chunks()
         lease.value = move db
     } else {
@@ -46,14 +51,14 @@ pub fn Store.defer_restored_chunks(mut db: Store) {
 // chunk. Watch the server mirror as well as the ordinary lifecycle hooks.
 // Query only affected owners and settle on the previous simulation step.
 // The ring coalesces transitions, so consult its current state on both edges.
-priv fn Store.mirror_edge(mut db: Store, c: Chunk) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+priv fn Store.mirror_edge(mut db: Store, c: Chunk) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if !db.chunks.contains(c) { return }
     let loaded = marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz)
     if loaded { let _ = db.pending_loads.remove(c) }
-    db.apply_chunk(c, loaded)
+    db.apply_chunk(c, loaded, LOAD_ATTEMPTS)
 }
 
-pub fn Store.observe_chunks(mut db: Store) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn Store.observe_chunks(mut db: Store) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if db.chunks.len() == 0u64 { return }
     let events = [marrow.chunk_event_empty(); 32]
     let gap = false
@@ -77,13 +82,13 @@ pub fn Store.observe_chunks(mut db: Store) needs { marrow.Core, marrow.WorldRead
     }
 }
 
-pub fn Store.reconcile(mut db: Store) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn Store.reconcile(mut db: Store) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if db.pending_loads.len() == 0u64 { return }
     let waiting = db.pending_loads.keys()
     for c in waiting {
         let .Some(attempts) = db.pending_loads.remove(c) else { continue }
         if marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz) {
-            db.apply_chunk(c, true)
+            db.apply_chunk(c, true, attempts)
         } else if attempts > 1u8 {
             let _ = db.pending_loads.insert(c, attempts - 1u8)
         }
@@ -91,43 +96,56 @@ pub fn Store.reconcile(mut db: Store) needs { marrow.Core, marrow.WorldRead, mar
 }
 
 pub fn Store.chunk_event(mut db: Store, c: Chunk, loaded: bool)
-    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _ = db.pending_loads.remove(c)
     if !db.chunks.contains(c) { return }
     if loaded && !marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz) {
         let _ = db.pending_loads.insert(c, LOAD_ATTEMPTS)
         return
     }
-    db.apply_chunk(c, loaded)
+    db.apply_chunk(c, loaded, LOAD_ATTEMPTS)
 }
 
-priv fn Store.apply_chunk(mut db: Store, c: Chunk, loaded: bool)
-    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+priv fn Store.apply_chunk(mut db: Store, c: Chunk, loaded: bool, attempts: u8)
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let .Some(members) = db.chunks.remove(c) else { return }
-    for p in members {
+    let verified = false
+    let retry = false
+    let kept = 0u64
+    for j in 0u64..members.len() {
+        let p = members[j]
         let .Some(i) = db.positions.lookup(p) else { continue }
         if loaded {
-            db.attach(i)
-        } else {
+            let status = db.attach_checked(i, mut verified)
+            if status == .Replaced { db.retire_owner(i); continue }
+            if status == .Waiting { retry = true }
+        } else if db.machines[i].loaded {
+            let closed = db.machines[i].viewers == 0u64
             db.close_at(p)
             db.detach(i)
+            db.machines[i].check_owner = db.sleep.active()
+            if closed { db.park(i) }
         }
+        members[kept] = p
+        kept += 1u64
     }
-    let _ = db.chunks.insert(c, move members)
+    if retry && attempts > 1u8 { let _ = db.pending_loads.insert(c, attempts - 1u8) }
+    members.truncate(kept)
+    if !members.is_empty() { let _ = db.chunks.insert(c, move members) }
 }
 
-priv fn change_chunk(loaded: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+priv fn change_chunk(loaded: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let e = marrow.Core.event_context()
     let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
     lease.value.chunk_event(Chunk { dim: e.dim, cx: e.cx, cz: e.cz }, loaded)
     marrow.state_release(move lease)
 }
 
-pub fn on_chunk_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_chunk_load() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     change_chunk(true)
 }
 
-pub fn on_chunk_unload() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_chunk_unload() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     change_chunk(false)
 }
 
@@ -139,7 +157,10 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         if !lease.value.deadlines.checked || lease.value.deadlines.hosted
             || !lease.value.deadlines.is_empty() || lease.value.checkpoint != NEVER {
             let runs = if marrow.WorldRead.server_tick_state() is .Some(t) { t.runs_normally } else { false }
-            lease.value.tick(runs)
+            if runs && !(lease.value.sleep.active() && lease.value.sleep.last_running_hook == .Some(marrow.Core.tick())) {
+                lease.value.tick(true)
+                if lease.value.sleep.active() { lease.value.sleep.last_running_hook = .Some(marrow.Core.tick()) }
+            }
         }
         if !lease.value.menus.is_empty() { lease.value.sync_menus() }
         if lease.value.checkpoint <= lease.value.now && !checkpoint(mut lease.value) {
@@ -149,17 +170,21 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     marrow.state_release(move lease)
 }
 
-pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let e = marrow.Core.event_context()
     if e.block_hash != prim.id_hash_full(STATION) { return }
     let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
     if !lease.value.blocked {
-        let _ = lease.value.get_or_create(Location { dim: e.dim, x: e.x, y: e.y, z: e.z })
+        let p = Location { dim: e.dim, x: e.x, y: e.y, z: e.z }
+        if lease.value.positions.lookup(p) is .Some(i) {
+            if lease.value.machines[i].check_owner { lease.value.retire_owner(i) }
+        }
+        let _ = lease.value.get_or_create(p)
     }
     marrow.state_release(move lease)
 }
 
-pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
     let e = marrow.Core.event_context()
     if e.block_hash != prim.id_hash_full(STATION) || e.player_id == 0u32 { return }
     if e.item_hash != 0u64 && marrow.WorldRead.player_vitals(e.player_id) is .Some(v) {
@@ -178,8 +203,13 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     marrow.state_release(move lease)
 }
 
-pub fn Store.destroy(mut db: Store, p: Location) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn Store.destroy(mut db: Store, p: Location) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let .Some(i) = db.positions.lookup(p) else { return }
+    let c = p.chunk()
+    if db.machines[i].check_owner && !marrow.WorldRead.is_loaded(c.dim, c.cx, c.cz) { return }
+    // The committed break authenticates the old owner after its block is gone.
+    let verified = false
+    db.resume_work(i, mut verified)
     db.close_at(p)
     db.detach(i)
     for slot in 0u32..2u32 {
@@ -197,7 +227,7 @@ pub fn Store.destroy(mut db: Store, p: Location) needs { marrow.Core, marrow.Wor
     db.forget(i)
 }
 
-pub fn on_block_break_committed(e: marrow.BlockBreakCommittedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_block_break_committed(e: marrow.BlockBreakCommittedEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if e.block_hash != prim.id_hash_full(STATION) { return }
     let .Some(lease) = marrow.state_claim_server<Store>(new_store) else { return }
     lease.value.destroy(Location { dim: e.dim, x: e.x, y: e.y, z: e.z })

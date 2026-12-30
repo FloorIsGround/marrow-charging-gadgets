@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with the 0.3.25 CLI and Blood 0.0.26 on PATH.
+# Use matching Marrow CLI, SDK and library versions with Blood 0.0.26.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 sdk="${MARROW_SDK:-$(marrow sdk path)}"
@@ -26,10 +26,10 @@ PY
     for action in check lint test; do
         blood --no-color --db "$tmp/blood-db" "$action" charginggadgets
     done
-    blood --no-color --db "$tmp/blood-db" test charginggadgets -k "randomized catch-up" --seeds 20261229:256
+    blood --no-color --db "$tmp/blood-db" test charginggadgets -k "randomized catch-up" --seeds 20261229:4096
 )
 marrow test station --sdk "$sdk" --db "$tmp/test-db"
 marrow pack station --sdk "$sdk" --no-shrink --db "$tmp/pack-db" -o "$tmp/pack"
-python3 host/check_sources.py "$tmp/pack"
+python3 host/check_sources.py "$tmp/pack" --unpack "$tmp/layers/station"
 marrow fuse station --sdk "$sdk" --db "$tmp/fuse-db" --mc 26.4.1 --compile \
     --sandbox --check-sides --exclude-tests --release -o "$tmp/station.clot"

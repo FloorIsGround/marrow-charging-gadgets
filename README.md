@@ -14,11 +14,11 @@ Craft the station with four iron ingots, two redstone dust, two lapis lazuli and
 
 The block and item share the ID `charginggadgets:charging_station`. Place the block and use it to open the container. The left slot takes fuel and the right takes a rechargeable item. Shift-click to move stacks. Hover over the red gauge to read the exact stored FE and remaining burn time. At full capacity the station preserves both unlit fuel and the unused part of a lit piece.
 
-The item port exposes fuel at index 0 and the device at index 1. The energy port accepts FE. Every face accesses the same inventory and buffer. Machines generate up to 625 FE and transfer up to 2,500 FE per running tick. Loaded machines continue with the screen closed. Unloaded chunks and time offline provide no energy.
+The item port exposes fuel at index 0 and the device at index 1. The energy port accepts FE. Every face accesses the same inventory and buffer. Machines generate up to 625 FE and transfer up to 2,500 FE per running tick. Loaded machines continue with the screen closed. By default a station pauses when its chunk unloads. A server with the [optional world clock](#optional-scheduler) can keep a closed station working on its own contents. Time offline never counts.
 
 ## Build
 
-Use the [Marrow 0.3.25 CLI, SDK and library](https://github.com/MarrowMC/marrow/releases/tag/v0.3.25) together with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a compatible compiler. Run these commands at the repository root.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a matching Marrow CLI, SDK and library. Both [0.3.25](https://github.com/MarrowMC/marrow/releases/tag/v0.3.25) and [0.3.26](https://github.com/MarrowMC/marrow/releases/tag/v0.3.26) have been tested. Run these commands at the repository root.
 
 ```sh
 marrow check station --sandbox --strict-wiring --check-textures
@@ -27,22 +27,38 @@ marrow fuse station --compile --release --exclude-tests --sandbox --check-sides 
   --mc 26.4.1 -o build/charging-gadgets.clot
 ```
 
-For a larger pack, copy just [station](station) into the source mods folder before fusing it for the target platform. Use matching content on the server and clients. The station has no required mod dependencies. For separate source and asset archives, use `marrow pack station --no-shrink -o build/pack` to preserve the original texture bytes. Keep the notices with any redistribution.
+For a larger pack, copy just [station](station) into the source mods folder before fusing it for the target platform. Use matching content on the server and clients. The station has no required mod dependencies. For separate source and asset archives, use `marrow pack station --no-shrink -o build/pack` to preserve the original texture bytes. Keep the notices with any redistribution. Keep both archives together. The assets include the station’s motion heightmap tag. Previously saved columns can retain their old heightmap until a block update causes Minecraft to recalculate it.
 
 ## Optional scheduler
 
-Standalone mode uses an exact local deadline queue. It requires no simulated tick library, provider or TPS governor. The optional service is a local integration pending distribution by its authors. To opt in with a compatible checkout, place the two packages next to the station before fusion.
+The station works by itself. Its local scheduler wakes a loaded station only when there is work to do. It has no dependency on a simulated tick library or TPS governor.
+
+Installing the separate, self-contained **marrow-sim-host 0.2.0** on the server opts into two features. This is a single server package. Clients need only the station. The host can schedule long waits for loaded stations, and its durable world clock lets a closed station use its own fuel, buffer and device while the chunk is away. The station calculates the result once when the owning block loads, before exposing the inventory. It never keeps a chunk loaded, draws from neighbors or runs during a server shutdown. Frozen time adds nothing. A single `/tick step` counts once.
+
+To use a compatible source export, place the provider beside the station before fusing the server pack. The [verification notes](docs/verification.md) identify the exact tested build. No provider code ships here.
 
 ```text
 mods/
   station/
-  marrow_sim_host/     0.1.0
-  marrow_sim_sched/    0.2.0
+  marrow_sim_host/
 ```
 
-Run `marrow check mods --strict-wiring`, then `marrow fuse mods --compile --release --check-sides --mc 26.4.1 -o build/with-host.clot`. The SDK-only package sandbox excludes the host's separate library dependency. The station itself always uses SDK packages only.
+```sh
+marrow check mods --sandbox --strict-wiring
+marrow fuse mods --compile --release --check-sides --mc 26.4.1 -o build/with-host.clot
+```
 
-On the first running server tick, check the log for `Charging Gadgets scheduler=standalone` or `Charging Gadgets scheduler=marrow-sim-host`. The first successful long wait in hosted mode logs `Charging Gadgets received first hosted wake`. If service delivery fails, the station logs `Charging Gadgets scheduler failover=standalone` and finishes the session on its own clock. Adding or removing the provider between launches needs no save conversion.
+To keep hosted wakes but pause unloaded stations, put this line in the server's `config/charginggadgets.bcfg` and reopen the world.
+
+```toml
+unloaded_progress = "false"
+```
+
+The legacy v1 service schedules loaded waits only. The earlier tests used the two-package distribution, `marrow_sim_host` 0.1.0 with `marrow_sim_sched` 0.2.0. For that setup place both beside the station and use `marrow check mods --strict-wiring`. Install only one host.
+
+Check the server log for `Charging Gadgets scheduler=standalone` or `Charging Gadgets scheduler=marrow-sim-host`. The separate marker `Charging Gadgets unloaded=world-clock` confirms that the durable clock is active. `Charging Gadgets unloaded=disabled` confirms the server setting. The first successful hosted wake and first applied unloaded interval each log once. An invalid clock pauses unloaded work. A failed wake service returns loaded work to local scheduling for the session.
+
+Adding the provider grants no time to old saves. Removing it or disabling progress discards pending time while retaining the last recorded inventory, FE and paid fuel. See [time and saves](docs/behavior.md#time-sleep-and-saves) before changing a pack.
 
 ## Interoperability
 
