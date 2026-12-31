@@ -206,3 +206,18 @@ test "loss of FULL mirror status alone pauses a burn and reload starts on the ne
     }
     marrow.sim_close(move s)
 }
+
+test "energy port accepts both standard energy hash and marrow:fe alias" {
+    let s = marrow.sim_new()
+    let p = test_location()
+    let db = new_store()
+    provide { marrow.SimHost(s) } { let _ = db.get_or_create(p) }
+    let req = port_request(marrow.PORT_DOMAIN_ENERGY, prim.id_hash_full("marrow:fe"), 12_345i64)
+    req.simulate = true
+    assert drive_port(s, mut db, req) == 12_345i64
+    assert db.machines[0u64].tank.stored == 0u64
+    req.simulate = false
+    assert drive_port(s, mut db, req) == 12_345i64
+    assert db.machines[0u64].tank.stored == 12_345u64
+    marrow.sim_close(move s)
+}

@@ -52,7 +52,8 @@ priv fn port_move(mut db: Store, i: u64, q: marrow.PortIoRequest) -> bool
     if q.amount <= 0i64 || q.resource_hash == 0u64 { return reply(0u64, true) }
     let wanted = q.amount.to_u64()
     if q.domain == marrow.PORT_DOMAIN_ENERGY {
-        if q.op != marrow.PORT_IO_OP_INSERT || q.resource_hash != marrow.PORT_ENERGY_RESOURCE_HASH
+        if q.op != marrow.PORT_IO_OP_INSERT
+            || (q.resource_hash != marrow.PORT_ENERGY_RESOURCE_HASH && q.resource_hash != prim.id_hash_full("marrow:fe"))
             || q.meta_id != 0u32 || (q.slot_start != 0u32 && q.slot_start != marrow.PORT_IO_SLOT_ANY) {
             return reply(0u64, true)
         }

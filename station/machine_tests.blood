@@ -290,3 +290,19 @@ test "a stack without room for the energy keys stays in its owner's inventory" {
     assert stored_energy(c) == .Some(0u64)
     marrow.sim_close(move s)
 }
+
+test "charging any MCNT FE item sets both energy and durability bar components" {
+    let s = marrow.sim_new()
+    let cat = blank_catalog()
+    let battery_id = prim.id_hash_full("powah:battery_starter")
+    let _ = cat.powered.insert(battery_id, 1_000_000u64)
+    let c = plain(battery_id, 1u64)
+    provide { marrow.SimHost(s) } {
+        assert capacity(mut cat, c) == 1_000_000u64
+        assert charge_patch(mut c, 500_000u64, 1_000_000u64)
+        assert stored_energy(c) == .Some(500_000u64)
+        let .Some(p) = component.decode_patch(c.patch.view_of()) else { assert false; return }
+        assert p.has_key(component.KEY_ENERGY) && p.has_key(component.KEY_BAR)
+    }
+    marrow.sim_close(move s)
+}

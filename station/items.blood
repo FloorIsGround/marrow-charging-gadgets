@@ -187,7 +187,7 @@ priv fn encode_charge(c: Cargo, energy: u64, cap: u64) -> Option<Vec<u8>> {
     let .Some(p) = read_patch(c) else { return .None }
     let encoded = component.encode_energy_i64(energy.to_i64())
     p.set_key(component.KEY_ENERGY, encoded.view_of())
-    if gadget_capacity(c.item) != 0u64 || mining_gadget(c.item) || p.has_key(component.KEY_BAR) {
+    if cap > 0u64 {
         let fill = energy.to_f64() / cap.to_f64()
         let width = (13.0f64 * fill + 0.5f64).to_u8()
         let red = std.num.min(255u32, ((1.0f64 - fill) * 510.0f64).to_u32())
