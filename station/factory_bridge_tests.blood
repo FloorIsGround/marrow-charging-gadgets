@@ -50,4 +50,144 @@ test "charging station factory bridge encodes, settles cross-mod FE + item charg
 
     wire.put_u64_le(mut settle_ok, 64u64, 4999u64)
     assert decode_station_settle(settle_ok, parked, false) is .None
+
+    // Verify encode_station_upsert emits canonical PORT_ENERGY_RESOURCE_HASH on both nodes.
+    let encoded = encode_station_upsert(1u64, 1u64, parked.pos, 123u64, 10000u64, true)
+    // Header(28) + Node0Hdr(20) = 48 -> Slot0 key @ +8, locked @ +32
+    // Node1Hdr(20) @ 96 -> Slot0 @ 116: key @ +8, locked @ +32
+    assert wire.get_u64_le(encoded.view_of(), 48u64 + 8u64) == marrow.PORT_ENERGY_RESOURCE_HASH
+    assert wire.get_u64_le(encoded.view_of(), 48u64 + 32u64) == marrow.PORT_ENERGY_RESOURCE_HASH
+    assert wire.get_u64_le(encoded.view_of(), 116u64 + 8u64) == marrow.PORT_ENERGY_RESOURCE_HASH
+    assert wire.get_u64_le(encoded.view_of(), 116u64 + 32u64) == marrow.PORT_ENERGY_RESOURCE_HASH
+
+    // Verify backward compatibility with legacy 1u64 key (Pulse 0.3.2) and rejection of unknown keys.
+    wire.put_u64_le(mut settle_ok, 64u64, 5000u64)
+    wire.put_u64_le(mut settle_ok, 56u64, 1u64)
+    wire.put_u64_le(mut settle_ok, 100u64, 1u64)
+    wire.put_u64_le(mut settle_ok, 140u64, 1u64)
+    assert decode_station_settle(settle_ok, parked, false) == .Some(SettledStation {
+        settled_world_tick: 200u64, after_stored: 1000u64, charged_item: 4000u64, external_received: 5000u64,
+    })
+
+    wire.put_u64_le(mut settle_ok, 100u64, 0xDEADu64)
+    assert decode_station_settle(settle_ok, parked, false) is .None
+}
+
+test "charging station factory bridge resets probe on negative service_call without calling remove" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let svc = marrow.service_hash(CLOCK_SERVICE)
+    let p = test_location()
+    let db = new_store()
+    let m = machine(p, 1u64)
+    m.loaded = false
+    m.tank.stored = 500u64
+    let i = db.add(move m)
+    db.sleep.enabled = true
+    db.sleep.instance = 42u32
+
+    let pong = [0u8; 24]
+    pong[0u64] = 1u8
+    wire.put_u16_le(mut pong, 10u64, 0x009Fu16)
+    let upsert_ack = [0u8; 20]
+    upsert_ack[0u64] = 1u8
+    wire.put_u64_le(mut upsert_ack, 4u64, 100u64)
+    wire.put_u32_le(mut upsert_ack, 12u64, 1u32)
+    marrow.sim_register_service_reply(s, svc, OP_PING_STATUS, pong)
+
+    provide { marrow.SimHost(s) } {
+        // Case 1: Quarantine error on op13 upsert resets probe/handle and skips op15 remove.
+        marrow.sim_register_service_error(s, svc, OP_FACTORY_SUBGRAPH_UPSERT, marrow.SERVICE_ERR_TRAPPED)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.service_bus.calls.truncate(0u64)
+        })
+        db.park_factory(i)
+        assert !db.factory.probed && !db.factory.enabled && db.factory.svc == 0u64
+        assert !db.factory.parked.contains(p) && db.machines[i].tank.stored == 500u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            for ci in 0u64..st.service_bus.calls.len() {
+                assert st.service_bus.calls[ci].op != OP_FACTORY_SUBGRAPH_REMOVE
+            }
+        })
+
+        // Hot-reload recovers cleanly on next park_factory.
+        marrow.sim_register_service_reply(s, svc, OP_PING_STATUS, pong)
+        marrow.sim_register_service_reply(s, svc, OP_FACTORY_SUBGRAPH_UPSERT, upsert_ack)
+        db.park_factory(i)
+        assert db.factory.probed && db.factory.enabled && db.factory.svc == svc
+        assert db.factory.parked.contains(p)
+
+        // Case 2: Quarantine error on op14 settle resets probe/handle, preserves buffer, skips op15 remove.
+        marrow.sim_register_service_error(s, svc, OP_FACTORY_SUBGRAPH_SETTLE, marrow.SERVICE_ERR_TRAPPED)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.service_bus.calls.truncate(0u64)
+        })
+        db.settle_factory(i, true, false)
+        assert !db.factory.probed && !db.factory.enabled && db.factory.svc == 0u64
+        assert !db.factory.parked.contains(p) && db.machines[i].tank.stored == 500u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            for ci in 0u64..st.service_bus.calls.len() {
+                assert st.service_bus.calls[ci].op != OP_FACTORY_SUBGRAPH_REMOVE
+            }
+        })
+    }
+}
+
+test "charging station factory checkpoint save-skew in both directions never dupes or drops buffer" {
+    for skew_pulse_newer in [false, true] {
+        let s = marrow.sim_new()
+        let p = test_location()
+        let db = sleep_after_one(s, test_queued(4u64))
+        let svc = marrow.service_hash(CLOCK_SERVICE)
+        let pong = [0u8; 24]
+        pong[0u64] = 1u8
+        wire.put_u16_le(mut pong, 10u64, 0x009Fu16)
+        wire.put_u32_le(mut pong, 12u64, 42u32)
+        wire.put_u64_le(mut pong, 16u64, 10u64)
+        let upsert_ack = [0u8; 20]
+        upsert_ack[0u64] = 1u8
+        wire.put_u64_le(mut upsert_ack, 4u64, 1001u64)
+        wire.put_u32_le(mut upsert_ack, 12u64, 1u32)
+        marrow.sim_register_service_reply(s, svc, OP_PING_STATUS, pong)
+        marrow.sim_register_service_reply(s, svc, OP_FACTORY_SUBGRAPH_UPSERT, upsert_ack)
+        marrow.sim_register_service_reply(s, svc, OP_FACTORY_SUBGRAPH_REMOVE, [1u8, 0u8, 0u8, 0u8])
+
+        // Settle +4000 FE external credit into the unloaded station before checkpoint.
+        let settle_ext = [0u8; 112]
+        wire.put_u16_le(mut settle_ext, 0u64, 1u16)
+        wire.put_u16_le(mut settle_ext, 4u64, 1u16)
+        wire.put_u16_le(mut settle_ext, 6u64, 1u16)
+        settle_ext[10u64] = RESP_FLAG_COMPLETED
+        wire.put_u64_le(mut settle_ext, 12u64, 1010u64)
+        settle_ext[48u64] = DOMAIN_ENERGY
+        wire.put_u64_le(mut settle_ext, 56u64, marrow.PORT_ENERGY_RESOURCE_HASH)
+        wire.put_u64_le(mut settle_ext, 64u64, 4000u64)
+        wire.put_u64_le(mut settle_ext, 72u64, ENERGY_NODE_ID)
+        wire.put_u16_le(mut settle_ext, 84u64, 1u16)
+        settle_ext[90u64] = DOMAIN_ENERGY
+        wire.put_u64_le(mut settle_ext, 96u64, marrow.PORT_ENERGY_RESOURCE_HASH)
+        wire.put_u64_le(mut settle_ext, 104u64, 4625u64)
+        marrow.sim_register_service_reply(s, svc, OP_FACTORY_SUBGRAPH_SETTLE, settle_ext)
+
+        provide { marrow.SimHost(s) } {
+            db.factory.probed = false
+            db.park_factory(0u64)
+            assert db.factory.parked.contains(p)
+            for _ in 0u64..9u64 { db.tick(true) }
+            clock_at(s, 10u64)
+            assert checkpoint(mut db)
+            assert db.machines[0u64].tank.stored == 4625u64
+
+            // Simulate reboot with save skew: Pulse either ahead (1015) or behind (1005) mod's saved 1010.
+            let .Some(next) = load_store() else { assert false; return }
+            assert next.factory.parked.is_empty() && next.machines[0u64].tank.stored == 4625u64
+            let skewed_base = if skew_pulse_newer { 1015u64 } else { 1005u64 }
+            present(s, 99u32, 61u64, 1u64, skewed_base + 1u64, 30u64, false)
+            owner_block(s, p, STATION)
+            next.chunk_event(p.chunk(), true)
+            // Unmatched history is discarded; exact saved buffer (4625 FE) preserved with zero dupe/loss!
+            assert next.sleep.starts.is_empty() && next.machines[0u64].tank.stored == 4625u64
+        }
+        marrow.sim_close(move s)
+    }
 }

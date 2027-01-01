@@ -24,8 +24,13 @@ priv const SETTLE_FLAG_CLAIM_ONLY: u16 = 1u16 << 2u16
 priv const RESP_FLAG_COMPLETED: u8 = 1u8 << 0u8
 
 priv const DOMAIN_ENERGY: u8 = 2u8
-priv const RES_ENERGY: u64 = 1u64
+priv const RES_ENERGY: u64 = marrow.PORT_ENERGY_RESOURCE_HASH
+priv const RES_ENERGY_LEGACY: u64 = 1u64
 priv const SLOT_ENERGY: u8 = 4u8
+
+priv fn is_energy_key(k: u64) -> bool {
+    k == RES_ENERGY || k == RES_ENERGY_LEGACY
+}
 priv const NODE_ENABLED: u8 = 1u8 << 0u8
 priv const EDGE_ENABLED: u8 = 1u8 << 0u8
 priv const FILTER_NONE: u8 = 0u8
@@ -210,7 +215,7 @@ pub fn decode_station_settle(src: [u8], parked: ParkedStation, claim_only: bool)
     let net_fe: i64 = 0i64
     for di in 0u64..delta_count {
         let doff = pos + di * 24u64
-        if src[doff] == DOMAIN_ENERGY && wire.get_u64_le(src, doff + 8u64) == RES_ENERGY
+        if src[doff] == DOMAIN_ENERGY && is_energy_key(wire.get_u64_le(src, doff + 8u64))
             && wire.get_u32_le(src, doff + 4u64) == 0u32 {
             net_fe = wire.get_u64_le(src, doff + 16u64).to_i64()
         }
@@ -235,7 +240,7 @@ pub fn decode_station_settle(src: [u8], parked: ParkedStation, claim_only: bool)
         let key = wire.get_u64_le(src, pos + 8u64)
         let amount = wire.get_u64_le(src, pos + 16u64)
         pos += 24u64
-        if slot_id != 0u16 || domain != DOMAIN_ENERGY || key != RES_ENERGY { return .None }
+        if slot_id != 0u16 || domain != DOMAIN_ENERGY || !is_energy_key(key) { return .None }
         if nid == ENERGY_NODE_ID {
             if seen_energy { return .None }
             seen_energy = true
@@ -276,6 +281,12 @@ pub fn Store.park_factory(mut db: Store, i: u64) needs { marrow.Core } {
     let req = encode_station_upsert(id, 1u64, p, db.machines[i].tank.stored, demand, with_item_node)
     let resp: [u8; 32] = [0u8; 32]
     let n = marrow.Core.service_call(db.factory.svc, OP_FACTORY_SUBGRAPH_UPSERT, req.view_of(), mut resp)
+    if n < 0i64 {
+        db.factory.probed = false
+        db.factory.enabled = false
+        db.factory.svc = 0u64
+        return
+    }
     if n != 20i64 || wire.get_u16_le(resp, 0u64) != PROTO_VERSION
         || wire.get_u16_le(resp, 2u64) != STATUS_OK {
         remove_station_remote(db.factory.svc, id)
@@ -308,6 +319,12 @@ pub fn Store.settle_factory(mut db: Store, i: u64, detach: bool, claim_only: boo
 
     let resp = [0u8; 1024]
     let n = marrow.Core.service_call(db.factory.svc, OP_FACTORY_SUBGRAPH_SETTLE, req, mut resp)
+    if n < 0i64 {
+        db.factory.probed = false
+        db.factory.enabled = false
+        db.factory.svc = 0u64
+        return
+    }
     if n < 48i64 || n > 1024i64 {
         remove_station_remote(db.factory.svc, parked.id)
         return

@@ -1,7 +1,7 @@
 namespace charginggadgets
 
 pub fn on_init() needs { marrow.Core } {
-    marrow.Core.log(.Info, "Charging Gadgets 0.2.5 initialized")
+    marrow.Core.log(.Info, "Charging Gadgets 0.2.6 initialized")
 }
 
 pub fn on_shutdown() needs { marrow.Core } {

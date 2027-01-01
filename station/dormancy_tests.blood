@@ -99,6 +99,16 @@ test "world clock requires the complete durable protocol, live flags and consist
     assert decode_clock(ping, raw, ts).is_none()
     clock_frames(mut ping, mut raw, 1u32, 7u64, 2u64, 3u64, NEVER, false)
     assert decode_clock(ping, raw, ts).is_none()
+    // WorldWrite.tick_hold (frozen=false, runs_normally=false, stepping=false) sets GOV_FLAG_FROZEN (1) per v1 §5.4.
+    let hold = marrow.server_tick_state_default()
+    hold.frozen = false
+    hold.stepping = false
+    hold.runs_normally = false
+    clock_frames(mut ping, mut raw, 1u32, 7u64, 2u64, 3u64, 0u64, true)
+    assert decode_clock(ping, raw, hold).is_some()
+    ping[7u64] = 0u8
+    raw[4u64] = 0u8
+    assert decode_clock(ping, raw, hold).is_none()
 }
 
 test "a world-clock reload settles once before the port, with freeze, step and an early provider hook" {

@@ -50,7 +50,7 @@ priv fn supports_clock(ping: [u8]) -> bool {
 /// A successful op6 with an unmounted save store is not proof of elapsed time.
 pub fn decode_clock(ping: [u8], raw: [u8], ts: marrow.ServerTickState) -> Option<ClockSample> {
     if !supports_clock(ping) || raw.len() != 32u64 || !clock_header(raw) { return .None }
-    let frozen = ts.frozen && !ts.stepping && !ts.runs_normally
+    let frozen = (ts.frozen || !ts.runs_normally) && !ts.stepping
     let flags = (if frozen { 1u8 } else { 0u8 }) | (if ts.sprinting { 2u8 } else { 0u8 })
     let clock_flags = if ts.runs_normally { 3u8 } else { 1u8 }
     if ping[7u64] != flags || raw[4u64] != flags || raw[5u64] != clock_flags

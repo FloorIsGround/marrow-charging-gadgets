@@ -2,11 +2,11 @@
   "layers": [
     {
       "kind": "code",
-      "file": "charginggadgets-0.2.5.marrow",
-      "blake3": "79896ef50cd4fbd8cbcca372da002348b7b065555f1ef2c924b0087334708c00",
-      "size": 67994,
+      "file": "charginggadgets-0.2.6.marrow",
+      "blake3": "0a346fa169f16d174d6689d970743f5d8c4403f5f71dc05fbc853a53a28497d2",
+      "size": 69690,
       "entries": 35,
-      "sha256": "2e537993301f28fb381ca77fcb925054973283333f4358f5ec2c2626ec237310"
+      "sha256": "a6772395acc46776c85b0046fec1642ca344d29b1f1392367b4c7646ce075d89"
     },
     {
       "kind": "assets",
